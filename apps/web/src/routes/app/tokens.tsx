@@ -1,50 +1,29 @@
 // @ts-nocheck
-import { AdvancedSettings } from "~/components/ui/advanced-settings";
-import { Disclosure, DisclosureSummary } from "~/components/ui/disclosure";
-import { ActionMenu, ActionMenuItem } from "~/components/ui/action-menu";
-import { LoadingState, DetailSurface } from "~/components/platform/shared";
-import { Select, SelectItem } from "~/components/ui/select";
+import { createFileRoute } from "@tanstack/react-router";
+import { tokenListResponseSchema } from "@agfs/contracts";
+import { Copy, KeyRound, Trash2 } from "lucide-react";
 import type { FormEvent } from "react";
 import { useEffect, useEffectEvent, useState } from "react";
-import { createFileRoute } from "@tanstack/react-router";
-import { Copy, KeyRound, Trash2 } from "lucide-react";
-import { tokenListResponseSchema } from "@agfs/contracts";
+import { DetailSurface, LoadingState } from "~/components/platform/shared";
+import { ActionMenu, ActionMenuItem } from "~/components/ui/action-menu";
+import { AdvancedSettings } from "~/components/ui/advanced-settings";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "~/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "~/components/ui/card";
+import { Disclosure, DisclosureSummary } from "~/components/ui/disclosure";
 import { Input } from "~/components/ui/input";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "~/components/ui/table";
-import { NOINDEX_ROBOTS, buildSeoHead, pageTitle } from "~/lib/seo";
+import { Select, SelectItem } from "~/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "~/components/ui/table";
+import { buildSeoHead, NOINDEX_ROBOTS, pageTitle } from "~/lib/seo";
 
 export const Route = createFileRoute("/app/tokens")({
-  head: () =>
-    buildSeoHead({
-      title: pageTitle("Tokens"),
-      description:
-        "Create and revoke AGFS tokens for CI jobs, remote agents, and unattended automation without exposing bucket credentials.",
-      robots: NOINDEX_ROBOTS,
-    }),
+  head: () => buildSeoHead({ title: pageTitle("Tokens"), description: "Create and revoke AGFS tokens for CI jobs, remote agents, and unattended automation without exposing bucket credentials.", robots: NOINDEX_ROBOTS }),
   component: TokensPage,
 });
 
 function TokensPage() {
-  const [tokens, setTokens] = useState<
-    ReturnType<typeof tokenListResponseSchema.parse>["tokens"]
-  >([]);
+  const [tokens, setTokens] = useState<ReturnType<typeof tokenListResponseSchema.parse>["tokens"]>([]);
   const [loading, setLoading] = useState(true);
   const [label, setLabel] = useState("");
   const [ttl, setTtl] = useState("30d");
@@ -54,331 +33,144 @@ function TokensPage() {
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useEffectEvent(async () => {
-    const response = await fetch("/api/v1/tokens");
-    const payload = await response.json();
-    if (!response.ok) {
-      throw new Error(payload.error ?? "Failed to load tokens");
-    }
-
-    const parsed = tokenListResponseSchema.parse(payload);
-    setTokens(parsed.tokens);
+    const response = await fetch("/api/v1/tokens"), payload = await response.json();
+    if (!response.ok) throw new Error(payload.error ?? "Failed to load tokens");
+    setTokens(tokenListResponseSchema.parse(payload).tokens);
   });
 
   useEffect(() => {
-    void refresh()
-      .catch((cause: unknown) => {
-        setError(
-          cause instanceof Error ? cause.message : "Failed to load tokens",
-        );
-      })
-      .finally(() => setLoading(false));
+    void refresh().catch((c: unknown) => setError(c instanceof Error ? c.message : "Failed to load tokens")).finally(() => setLoading(false));
   }, []);
 
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError(null);
-    setSecret(null);
-
+    event.preventDefault(); setError(null); setSecret(null);
     const response = await fetch("/api/v1/tokens", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        label,
-        ttl,
-        pathPrefix,
-        permissions:
-          permissionPreset === "read"
-            ? ["read"]
-            : ["read", "write", "delete", "share"],
-      }),
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ label, ttl, pathPrefix, permissions: permissionPreset === "read" ? ["read"] : ["read", "write", "delete", "share"] }),
     });
     const payload = await response.json();
-    if (!response.ok) {
-      setError(payload.error ?? "Failed to create token");
-      return;
-    }
-    setSecret(payload.token);
-    setLabel("");
-    await refresh();
+    if (!response.ok) return setError(payload.error ?? "Failed to create token");
+    setSecret(payload.token); setLabel(""); await refresh();
   }
 
   async function handleRevoke(id: string) {
     setError(null);
-    const response = await fetch(`/api/v1/tokens/${id}`, { method: "DELETE" });
-    const payload = await response.json();
-    if (!response.ok) {
-      setError(payload.error ?? "Failed to revoke token");
-      return;
-    }
+    const response = await fetch(`/api/v1/tokens/${id}`, { method: "DELETE" }), payload = await response.json();
+    if (!response.ok) return setError(payload.error ?? "Failed to revoke token");
     await refresh();
-  }
-
-  async function handleCopy() {
-    if (!secret) {
-      return;
-    }
-    await navigator.clipboard.writeText(secret);
   }
 
   return (
     <div className="space-y-6">
       <header className="workspace-page-heading">
         <h1 className="dashboard-title">Tokens</h1>
-        <p className="section-copy mt-2">
-          Give each agent the access it needs, and keep control of every
-          connection.
-        </p>
+        <p className="section-copy mt-2">Give each agent the access it needs, and keep control of every connection.</p>
       </header>
       <Disclosure key={secret ?? "create"} defaultOpen={!!secret}>
         <DisclosureSummary>
           <span>
             <span className="block font-semibold">Create a token</span>
-            <span className="mt-1 block text-xs font-normal text-muted-foreground">
-              Scoped access for your agents, with a one-time secret.
-            </span>
+            <span className="mt-1 block text-xs font-normal text-muted-foreground">Scoped access for your agents, with a one-time secret.</span>
           </span>
         </DisclosureSummary>
-        <div
-          className={
-            secret
-              ? "grid gap-6 xl:grid-cols-[minmax(0,1.1fr)_380px]"
-              : "max-w-3xl"
-          }
-        >
+        <div className={secret ? "grid gap-6 xl:grid-cols-[minmax(0,1.1fr)_380px]" : "max-w-3xl"}>
           <Card className="border-0 bg-transparent shadow-none">
             <CardHeader className="px-0 pt-0 sm:px-0 sm:pt-0">
-              <CardDescription>
-                Limit each agent to the access it needs. Tokens expire after 30
-                days by default, with a maximum of 90 days.
-              </CardDescription>
+              <CardDescription>Limit each agent to the access it needs. Tokens expire after 30 days by default, with a maximum of 90 days.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-5 px-0 pb-0 sm:px-0 sm:pb-0">
-              <form
-                className="grid gap-4 sm:grid-cols-2"
-                onSubmit={handleCreate}
-              >
+              <form className="grid gap-4 sm:grid-cols-2" onSubmit={handleCreate}>
                 <div className="space-y-2">
-                  <label className="section-label" htmlFor="token-label">
-                    Label
-                  </label>
-                  <Input
-                    id="token-label"
-                    onChange={(event) => setLabel(event.target.value)}
-                    placeholder="Build runner"
-                    value={label}
-                    required
-                  />
+                  <label className="section-label" htmlFor="token-label">Label</label>
+                  <Input id="token-label" onChange={(e) => setLabel(e.target.value)} placeholder="Build runner" value={label} required />
                 </div>
                 <div className="space-y-2">
-                  <label className="section-label" htmlFor="token-path">
-                    Allowed folder
-                  </label>
-                  <Input
-                    id="token-path"
-                    value={pathPrefix}
-                    onChange={(event) => setPathPrefix(event.target.value)}
-                    placeholder="/project"
-                  />
+                  <label className="section-label" htmlFor="token-path">Allowed folder</label>
+                  <Input id="token-path" value={pathPrefix} onChange={(e) => setPathPrefix(e.target.value)} placeholder="/project" />
                 </div>
                 <div className="space-y-2">
-                  <label className="section-label" htmlFor="token-permissions">
-                    Access
-                  </label>
-                  <Select
-                    aria-label="Access"
-                    id="token-permissions"
-                    value={permissionPreset}
-                    onValueChange={(value) => setPermissionPreset(value)}
-                  >
+                  <label className="section-label" htmlFor="token-permissions">Access</label>
+                  <Select aria-label="Access" id="token-permissions" value={permissionPreset} onValueChange={setPermissionPreset}>
                     <SelectItem value="read">Read only</SelectItem>
-                    <SelectItem value="edit">
-                      Read, write, delete, share
-                    </SelectItem>
+                    <SelectItem value="edit">Read, write, delete, share</SelectItem>
                   </Select>
                 </div>
-                <AdvancedSettings
-                  className="sm:col-span-2"
-                  summary={
-                    ttl
-                      ? `Expires after ${ttl}. Adjust the duration if needed.`
-                      : "Choose an expiration duration before creating the token."
-                  }
-                >
+                <AdvancedSettings className="sm:col-span-2" summary={ttl ? `Expires after ${ttl}. Adjust the duration if needed.` : "Choose an expiration duration before creating the token."}>
                   <div className="space-y-2">
-                    <label className="section-label" htmlFor="token-ttl">
-                      Expiration duration
-                    </label>
-                    <Input
-                      id="token-ttl"
-                      required
-                      onChange={(event) => setTtl(event.target.value)}
-                      placeholder="30d"
-                      value={ttl}
-                    />
+                    <label className="section-label" htmlFor="token-ttl">Expiration duration</label>
+                    <Input id="token-ttl" required onChange={(e) => setTtl(e.target.value)} placeholder="30d" value={ttl} />
                   </div>
-                  <p className="section-copy">
-                    Use 1h for an hour, 7d for a week, or 30d for a month.
-                    Maximum: 90 days.
-                  </p>
+                  <p className="section-copy">Use 1h for an hour, 7d for a week, or 30d for a month. Maximum: 90 days.</p>
                 </AdvancedSettings>
-                <div className="flex items-end">
-                  <Button className="w-full sm:w-auto" type="submit">
-                    <KeyRound className="size-4" />
-                    Create token
-                  </Button>
-                </div>
+                <div className="flex items-end"><Button className="w-full sm:w-auto" type="submit"><KeyRound className="size-4" />Create token</Button></div>
               </form>
-
-              <p className="text-xs leading-5 text-muted-foreground">
-                The token is shown only once. Copy it after creation and store
-                it securely.
-              </p>
+              <p className="text-xs leading-5 text-muted-foreground">The token is shown only once. Copy it after creation and store it securely.</p>
             </CardContent>
           </Card>
-
           {secret ? (
             <Card>
               <CardHeader>
-                <Badge className="w-fit" variant="secondary">
-                  Latest secret
-                </Badge>
+                <Badge className="w-fit" variant="secondary">Latest secret</Badge>
                 <CardTitle>Copy this now.</CardTitle>
-                <CardDescription>
-                  After this screen changes, the raw token value cannot be
-                  retrieved again.
-                </CardDescription>
+                <CardDescription>After this screen changes, the raw token value cannot be retrieved again.</CardDescription>
               </CardHeader>
               <CardContent>
                 <DetailSurface key={secret} label="New token secret">
-                  <div className="rounded-xl border border-border bg-muted/80 p-4 break-all font-mono text-sm leading-6 text-foreground">
-                    {secret}
-                  </div>
-                  <Button onClick={handleCopy} type="button" variant="outline">
-                    <Copy className="size-4" />
-                    Copy token
-                  </Button>
+                  <div className="rounded-xl border border-border bg-muted/80 p-4 break-all font-mono text-sm leading-6 text-foreground">{secret}</div>
+                  <Button onClick={() => void navigator.clipboard.writeText(secret)} type="button" variant="outline"><Copy className="size-4" />Copy token</Button>
                 </DetailSurface>
               </CardContent>
             </Card>
           ) : null}
         </div>
       </Disclosure>
-
-      {error ? (
-        <Alert variant="destructive">
-          <AlertTitle>Token request failed</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      ) : null}
-
+      {error ? <Alert variant="destructive"><AlertTitle>Token request failed</AlertTitle><AlertDescription>{error}</AlertDescription></Alert> : null}
       <Card>
         <CardHeader>
           <CardTitle>Issued tokens</CardTitle>
-          <CardDescription>
-            Keep labels clear so automation hosts are easy to identify and
-            retire when they are no longer needed.
-          </CardDescription>
+          <CardDescription>Keep labels clear so automation hosts are easy to identify and retire when they are no longer needed.</CardDescription>
         </CardHeader>
         <CardContent>
-          {loading ? (
-            <LoadingState label="Loading tokens" />
-          ) : tokens.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border bg-muted/70 px-6 py-16 text-center text-sm text-muted-foreground">
-              No tokens issued yet. Create one above for CI, remote agents, or
-              personal scripts.
-            </div>
+          {loading ? <LoadingState label="Loading tokens" /> : tokens.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-border bg-muted/70 px-6 py-16 text-center text-sm text-muted-foreground">No tokens issued yet. Create one above for CI, remote agents, or personal scripts.</div>
           ) : (
             <Table aria-label="Issued tokens">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Label</TableHead>
-                  <TableHead>Scope</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
+              <TableHeader><TableRow><TableHead>Label</TableHead><TableHead>Scope</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead></TableRow></TableHeader>
               <TableBody>
-                {tokens.map((token) => (
-                  <TableRow key={token.id}>
-                    <TableCell className="font-medium text-foreground">
-                      {token.label}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground">
-                      {token.pathPrefix}
-                      <br />
-                      {token.permissions.join(", ")}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={
-                          token.revokedAt ||
-                          (token.expiresAt &&
-                            Date.parse(token.expiresAt) <= Date.now())
-                            ? "warning"
-                            : "secondary"
-                        }
-                      >
-                        {token.revokedAt
-                          ? "Revoked"
-                          : token.expiresAt
-                            ? (Date.parse(token.expiresAt) <= Date.now()
-                                ? "Expired "
-                                : "Expires ") +
-                              new Date(token.expiresAt).toLocaleDateString()
-                            : "Active"}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex justify-end">
-                        <ActionMenu
-                          label={`Actions for ${token.label}`}
-                          disabled={!!token.revokedAt}
-                        >
-                          {!token.revokedAt ? (
-                            <ActionMenuItem asChild>
-                              <Button
-                                size="sm"
-                                type="button"
-                                variant="outline"
-                                onClick={async () => {
+                {tokens.map((token) => {
+                  const expired = Boolean(token.expiresAt && Date.parse(token.expiresAt) <= Date.now());
+                  return (
+                    <TableRow key={token.id}>
+                      <TableCell className="font-medium text-foreground">{token.label}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">{token.pathPrefix}<br />{token.permissions.join(", ")}</TableCell>
+                      <TableCell>
+                        <Badge variant={token.revokedAt || expired ? "warning" : "secondary"}>
+                          {token.revokedAt ? "Revoked" : token.expiresAt ? `${expired ? "Expired " : "Expires "}${new Date(token.expiresAt).toLocaleDateString()}` : "Active"}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex justify-end">
+                          <ActionMenu label={`Actions for ${token.label}`} disabled={!!token.revokedAt}>
+                            {!token.revokedAt ? <>
+                              <ActionMenuItem asChild>
+                                <Button size="sm" type="button" variant="outline" onClick={async () => {
                                   try {
-                                    const r = await fetch(
-                                      "/api/v1/platform/tokens/" +
-                                        token.id +
-                                        "/rotate",
-                                      { method: "POST" },
-                                    );
-                                    const v = await r.json();
+                                    const r = await fetch(`/api/v1/platform/tokens/${token.id}/rotate`, { method: "POST" }), v = await r.json();
                                     if (!r.ok) throw new Error(v.error);
-                                    setSecret(v.token);
-                                    await refresh();
-                                  } catch (e) {
-                                    setError(e.message);
-                                  }
-                                }}
-                              >
-                                Rotate token
-                              </Button>
-                            </ActionMenuItem>
-                          ) : null}
-                          {!token.revokedAt ? (
-                            <ActionMenuItem asChild>
-                              <Button
-                                onClick={() => handleRevoke(token.id)}
-                                size="sm"
-                                type="button"
-                                variant="ghost"
-                              >
-                                <Trash2 className="size-4 text-destructive" />
-                                Revoke
-                              </Button>
-                            </ActionMenuItem>
-                          ) : null}
-                        </ActionMenu>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                                    setSecret(v.token); await refresh();
+                                  } catch (e) { setError(e.message); }
+                                }}>Rotate token</Button>
+                              </ActionMenuItem>
+                              <ActionMenuItem asChild>
+                                <Button onClick={() => handleRevoke(token.id)} size="sm" type="button" variant="ghost"><Trash2 className="size-4 text-destructive" />Revoke</Button>
+                              </ActionMenuItem>
+                            </> : null}
+                          </ActionMenu>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}

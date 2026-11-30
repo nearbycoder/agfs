@@ -1,17 +1,13 @@
 #!/usr/bin/env node
 import { Command } from "commander";
-import { version } from "../package.json";
-import { registerSyncCommands } from "./commands/sync";
-import { registerAuthCommands } from "./commands/auth";
-import { registerFsCommands } from "./commands/fs";
-import { registerAutomationCommands } from "./commands/automation";
 import { diagnoseError } from "@agfs/sdk";
+import { version } from "../package.json";
+import { registerAuthCommands } from "./commands/auth";
+import { registerAutomationCommands } from "./commands/automation";
+import { registerFsCommands } from "./commands/fs";
+import { registerSyncCommands } from "./commands/sync";
 
-const program = new Command()
-  .name("agfs")
-  .description("AgentFilesystem CLI")
-  .version(version);
-
+const program = new Command().name("agfs").description("AgentFilesystem CLI").version(version);
 registerAuthCommands(program);
 registerFsCommands(program);
 registerSyncCommands(program);

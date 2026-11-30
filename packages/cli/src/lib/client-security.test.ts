@@ -3,7 +3,7 @@ import { link, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { AgfsClient } from "./client";
-import { writeDownloadFile } from "./safe-download";
+import { writeDownloadFile } from "./download";
 
 const roots: string[] = [];
 afterEach(async () => {

@@ -2,9 +2,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { lazy, Suspense } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AdvancedSettings } from "../ui/advanced-settings";
-import { CsvProfile } from "./CsvProfile";
+import { CsvProfile } from "./CsvTools";
 import { LineDiff } from "./LineDiff";
-import * as profiling from "../../lib/csv-profile";
+import * as profiling from "../../lib/csv-tools";
 
 afterEach(() => vi.restoreAllMocks());
 

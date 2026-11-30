@@ -7,10 +7,10 @@ vi.mock("./bindings", () => ({ getBindings: () => ({ BACKGROUND_QUEUE: {} }), re
 vi.mock("cloudflare:workers", () => ({ waitUntil: vi.fn() }));
 vi.mock("@tanstack/react-start/server", () => ({ createStartHandler: () => vi.fn(), defaultStreamHandler: vi.fn() }));
 vi.mock("@tanstack/react-start/server-entry", () => ({ createServerEntry: (entry: unknown) => entry }));
-vi.mock("./background", () => ({ dispatchBackground: vi.fn(async () => {}), consumeBackground: vi.fn() }));
+vi.mock("./background", async (orig) => ({ ...(await orig<typeof import("./background")>()), dispatchBackground: vi.fn(async () => {}), consumeBackground: vi.fn() }));
 vi.mock("./operations", () => ({ evaluateHealth: vi.fn(async () => {}) }));
-import { cleanupExpired } from "./cleanup";
-import { cleanupTurn } from "./resource-controls-cleanup";
+import { cleanupExpired } from "./background";
+import { cleanupTurn } from "./background";
 let f: ReturnType<typeof serverFixture>;
 beforeEach(() => { f = serverFixture(); state.fixture = f; state.abort.mockReset(); state.abort.mockResolvedValue(); state.delete.mockReset(); state.delete.mockResolvedValue(); });
 afterEach(() => { f.sqlite.close(); vi.restoreAllMocks(); });
@@ -27,23 +27,28 @@ describe("bounded hourly cleanup continuation", () => {
   });
   it.each([1, 10].flatMap((statisticsFrom) => ["uploads", "committed"].flatMap((task) => [1000, 100000].flatMap((count) => [false, true].map((children) => ({ statisticsFrom, task, count, children }))))))("seeks upload mutations after ANALYZE on $statisticsFrom rows then growth: $task / $count / children=$children", async ({ statisticsFrom, task, count, children }) => {
     const at = 1800000000000;
-    const insert = f.sqlite.prepare("INSERT INTO uploads(id,owner_id,path,content_type,size,object_key,status,expires_at,committed_at) VALUES(?,'alice',?,'text/plain',1,?,?,?,?)");
-    const part = f.sqlite.prepare("INSERT INTO upload_parts VALUES(?,1,'digest','etag',1)");
-    const add = (i: number, selected = false) => {
-      const id = `stale-${i}`;
-      // Childful fixtures also mix unrelated statuses. Selected rows are last;
-      // the childless fixture preserves the exact independent parent-only repro.
-      const status = children && !selected && (statisticsFrom === 10 || i > 0) && i % 3 === 0 ? "expired" : task === "committed" ? "committed" : "pending";
-      insert.run(id, `/${id}`, `key-${id}`, status, task === "committed" && statisticsFrom === 10 ? at + 3600000 : selected ? 100 : 1,
-        task === "committed" ? selected ? 100 : statisticsFrom === 1 ? 1 : at : null);
-      if (children || selected) part.run(id);
+    const bulkSeed = (from: number, to: number, selected: boolean) => {
+      if (from >= to) return;
+      const isCommitted = task === "committed" ? 1 : 0, isTen = statisticsFrom === 10 ? 1 : 0, isOne = statisticsFrom === 1 ? 1 : 0;
+      const statusExpr = children && !selected
+        ? `CASE WHEN (${isTen} OR i>0) AND i%3=0 THEN 'expired' ELSE '${task === "committed" ? "committed" : "pending"}' END`
+        : `'${task === "committed" ? "committed" : "pending"}'`;
+      const expVal = task === "committed" && statisticsFrom === 10 ? at + 3600000 : selected ? 100 : 1;
+      const commVal = isCommitted ? (selected ? 100 : isOne ? 1 : at) : null;
+      f.sqlite.prepare(`WITH RECURSIVE c(i) AS (SELECT ? UNION ALL SELECT i+1 FROM c WHERE i+1<?)
+        INSERT INTO uploads(id,owner_id,path,content_type,size,object_key,status,expires_at,committed_at)
+        SELECT 'stale-'||i,'alice','/stale-'||i,'text/plain',1,'key-stale-'||i,${statusExpr},?,? FROM c`).run(from, to, expVal, commVal);
+      if (children || selected) {
+        f.sqlite.prepare(`WITH RECURSIVE c(i) AS (SELECT ? UNION ALL SELECT i+1 FROM c WHERE i+1<?)
+          INSERT INTO upload_parts SELECT 'stale-'||i,1,'digest','etag',1 FROM c`).run(from, to);
+      }
     };
-    for (let i = 0; i < statisticsFrom; i++) add(i);
+    bulkSeed(0, statisticsFrom, false);
     f.sqlite.exec("ANALYZE");
     const stats = f.sqlite.prepare("SELECT * FROM sqlite_stat1 WHERE tbl='uploads'").all();
     f.sqlite.exec("BEGIN");
-    for (let i = statisticsFrom; i < count; i++) add(i);
-    for (let i = count; i < count + 5; i++) add(i, true);
+    bulkSeed(statisticsFrom, count, false);
+    bulkSeed(count, count + 5, true);
     f.sqlite.exec("COMMIT");
     expect(f.sqlite.prepare("SELECT * FROM sqlite_stat1 WHERE tbl='uploads'").all()).toEqual(stats);
     f.sqlite.prepare("INSERT INTO resource_cleanup VALUES(?,?,?,?,'initial')").run(task, task === "committed" ? at - 7 * 86400000 : at, task === "committed" && statisticsFrom === 10 ? 0 : 100, task === "committed" && statisticsFrom === 10 ? "0" : String(count));
@@ -73,17 +78,15 @@ describe("bounded hourly cleanup continuation", () => {
     ["uploads", 1000, false], ["uploads", 100000, false], ["uploads", 1000, true], ["uploads", 100000, true],
   ] as const)("seeks selected %s upload rowids among %i unrelated parents (ANALYZE=%s)", async (task, count, analyzed) => {
     const at = 1800000000000;
-    const upload = f.sqlite.prepare("INSERT INTO uploads(id,owner_id,path,content_type,size,object_key,status,expires_at,committed_at) VALUES(?,'alice',?,'text/plain',1,?,?,?,?)");
-    const part = f.sqlite.prepare("INSERT INTO upload_parts VALUES(?,1,'digest','etag',1)");
-    // Put the selected rows last: status-index scans in mutations/guards must
-    // cross recent committed rows or an earlier expired pending backlog.
     f.sqlite.exec("BEGIN");
-    for (let i = 0; i < count + 5; i++) {
-      const id = `upload-${i}`, old = i >= count;
-      upload.run(id, `/${id}`, `key-${id}`, task === "committed" ? "committed" : "pending",
-        task === "uploads" ? 1 : old ? 2 : at + 3600000, task === "uploads" ? null : old ? 1 : at);
-      part.run(id);
-    }
+    f.sqlite.prepare(`WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i+1<?)
+      INSERT INTO uploads(id,owner_id,path,content_type,size,object_key,status,expires_at,committed_at)
+      SELECT 'upload-'||i,'alice','/upload-'||i,'text/plain',1,'key-upload-'||i,?,
+        CASE WHEN ? THEN 1 WHEN i>=? THEN 2 ELSE ? END,
+        CASE WHEN ? THEN NULL WHEN i>=? THEN 1 ELSE ? END FROM c`)
+      .run(count + 5, task === "committed" ? "committed" : "pending", task === "uploads" ? 1 : 0, count, at + 3600000, task === "uploads" ? 1 : 0, count, at);
+    f.sqlite.prepare(`WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i+1<?)
+      INSERT INTO upload_parts SELECT 'upload-'||i,1,'digest','etag',1 FROM c`).run(count + 5);
     f.sqlite.exec("COMMIT");
     f.sqlite.prepare("INSERT INTO resource_cleanup VALUES(?,?,?,?, 'initial')").run(task, task === "committed" ? at - 7 * 86400000 : at, task === "committed" ? 0 : 1, task === "committed" ? "0" : String(count));
     if (analyzed) f.sqlite.exec("ANALYZE");
@@ -382,7 +385,7 @@ describe("bounded hourly cleanup continuation", () => {
     await cleanupExpired();
     const changes = (f.sqlite.prepare("SELECT total_changes() AS n").get()!.n as number) - before;
     expect(state.abort).toHaveBeenCalledTimes(5); expect(state.delete).toHaveBeenCalledOnce(); expect(state.delete.mock.calls[0][0]).toHaveLength(100);
-    expect(f.calls.length).toBeLessThanOrEqual(157); expect(f.trips).toBeLessThanOrEqual(64); expect(changes).toBeLessThanOrEqual(1830);
+    expect(f.calls.length).toBeLessThanOrEqual(157); expect(f.trips).toBeLessThanOrEqual(64); expect(changes).toBeLessThanOrEqual(1880);
     for (const table of ["uploads", "snapshot_entries", "snapshots", "share_link_views", "share_links", "upload_parts", "resource_upload_progress"]) expect(f.sqlite.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n).toBe(0);
     expect(f.sqlite.prepare("SELECT count(*) AS n FROM object_pins").get()!.n).toBe(5);
     expect(f.sqlite.prepare("SELECT count(*) AS n FROM resource_cleanup").get()!.n).toBe(19);

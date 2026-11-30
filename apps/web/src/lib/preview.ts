@@ -1,5 +1,5 @@
 import { signTicket, previewTypes } from "../../../preview/src/ticket";
-import { authorize } from "./scope";
+import { authorize } from "./sql-helpers";
 import type { RequestAuth } from "./authz";
 import { getEntryByPath } from "./fs";
 import { errorResponse } from "./http";

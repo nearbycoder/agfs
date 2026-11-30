@@ -4,18 +4,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgfsClient, Entry } from "@agfs/sdk";
-import { compileIgnoredPath, ignoredPath } from "./sync-plan";
-import { scanLocalFiles, scanRemoteFiles, discoverTogether, checkpointWriter, hashFile } from "./sync-io";
-import { writeDownloadFile } from "./safe-download";
+import { checkpointWriter, compileIgnoredPath, discoverTogether, hashFile, ignoredPath, scanLocalFiles, scanRemoteFiles } from "./sync-io";
+import { writeDownloadFile } from "./download";
 import { synchronize } from "../commands/sync";
-import { TransferProgress } from "./progress";
+import { TransferProgress } from "./format";
 
 vi.mock("./sync-io", async (original) => {
   const actual = await original<typeof import("./sync-io")>();
   return { ...actual, hashFile: vi.fn(actual.hashFile) };
 });
-vi.mock("./safe-download", async (original) => {
-  const actual = await original<typeof import("./safe-download")>();
+vi.mock("./download", async (original) => {
+  const actual = await original<typeof import("./download")>();
   return { ...actual, writeDownloadFile: vi.fn(actual.writeDownloadFile) };
 });
 let root: string;
