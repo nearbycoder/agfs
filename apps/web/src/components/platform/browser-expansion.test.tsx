@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { TextComparisonRows } from "./TextCompare";
+import { TextComparisonRows } from "./TextTools";
 import { RunArtifactTable, RunMetadataDisclosure } from "./RunCompare";
 import { resultPage } from "./ResultPage";
-import { compareText } from "~/lib/text-diff";
-import { compareArtifacts } from "~/lib/run-comparison";
+import { compareText } from "~/lib/text-tools";
+import { compareArtifacts } from "~/lib/browser-helpers";
 
 afterEach(() => vi.restoreAllMocks());
 

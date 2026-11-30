@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { readUploadPart } from "./upload-source";
+import { readUploadPart } from "./client";
 it("returns the exact owned full-part buffer without copying and preserves short reads", async () => {
   let allocated: Uint8Array;
   const file = { read: async (bytes: Uint8Array) => { allocated = bytes; bytes.fill(42); return { bytesRead: bytes.length }; } };

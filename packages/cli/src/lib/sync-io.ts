@@ -4,21 +4,42 @@ import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { mapConcurrent, mapConcurrentIterable, type Entry } from "@agfs/sdk";
 
+export interface SyncVersion { local: string; remote: string }
+export type SyncOperation = "upload" | "download" | "delete-local" | "delete-remote" | "compare" | "conflict" | "unchanged";
+
+export function syncOperation(local: string | undefined, remote: string | undefined, base: SyncVersion | undefined, propagateDeletes = false): SyncOperation {
+  if (!base) return local && remote ? "compare" : local ? "upload" : remote ? "download" : "unchanged";
+  const localChanged = local !== base.local, remoteChanged = remote !== base.remote;
+  if (!localChanged && !remoteChanged) return "unchanged";
+  if (localChanged && remoteChanged) return !local && !remote ? "unchanged" : "conflict";
+  if (!local) return propagateDeletes ? "delete-remote" : "unchanged";
+  if (!remote) return propagateDeletes ? "delete-local" : "unchanged";
+  return localChanged ? "upload" : "download";
+}
+
+export const ignoredPath = (relative: string, patterns: string[]) => compileIgnoredPath(patterns)(relative);
+
+/** Compile once per cycle; changes to the ignore file take effect next cycle. */
+export function compileIgnoredPath(patterns: string[]) {
+  const expressions = patterns.map((p) => {
+    const escaped = p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\0").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\0/g, ".*");
+    return new RegExp(`^(?:${p.includes("/") ? "" : "(?:.*/)?"}${escaped.replace(/\/$/, "")})(?:/.*)?$`);
+  });
+  return (relative: string) =>
+    relative.split("/").some((p) => p === ".git" || p === "node_modules" || p === ".agfsignore" || p.startsWith(".agfs-") || p === ".env" || p.startsWith(".env.")) ||
+    expressions.some((e) => e.test(relative));
+}
+
 export async function localVersion(file: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
   let before;
   try { before = await lstat(file); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  if (!before.isFile() || before.isSymbolicLink())
-    throw new Error("Sync refuses non-regular files: " + file);
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; }
+  if (!before.isFile() || before.isSymbolicLink()) throw new Error("Sync refuses non-regular files: " + file);
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.ino !== before.ino || opened.dev !== before.dev)
-      throw new Error("Local file changed during sync: " + file);
+    if (!opened.isFile() || opened.ino !== before.ino || opened.dev !== before.dev) throw new Error("Local file changed during sync: " + file);
     const hash = createHash("sha256");
     for await (const bytes of handle.createReadStream({ autoClose: false, signal })) hash.update(bytes);
     const after = await handle.stat();
@@ -28,18 +49,15 @@ export async function localVersion(file: string, signal?: AbortSignal) {
   } finally { await handle.close(); }
 }
 
-export async function hashFile(file: string, signal?: AbortSignal) {
-  return (await localVersion(file, signal))?.hash;
-}
+export const hashFile = async (file: string, signal?: AbortSignal) => (await localVersion(file, signal))?.hash;
 
 export async function scanLocalFiles(
-  root: string, ignored: (name: string) => boolean, concurrency: number, signal?: AbortSignal,
-  readVersion = localVersion,
+  root: string, ignored: (name: string) => boolean, concurrency: number, signal?: AbortSignal, readVersion = localVersion,
 ) {
   async function* walk(directory: string, relative = ""): AsyncGenerator<string> {
     signal?.throwIfAborted();
     for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const name = relative ? relative + "/" + entry.name : entry.name;
+      const name = relative ? `${relative}/${entry.name}` : entry.name;
       if (ignored(name)) continue;
       if (entry.isSymbolicLink()) throw new Error("Sync refuses symlinks: " + name);
       if (entry.isDirectory()) yield* walk(path.join(directory, entry.name), name);
@@ -60,20 +78,16 @@ export async function scanRemoteFiles(
   client: { list: (folder: string) => Promise<{ entries: Entry[] }> },
   root: string, ignored: (name: string) => boolean, concurrency: number, signal?: AbortSignal,
 ) {
-  const files = new Map<string, Entry>();
-  const folders = [{ folder: root, relative: "" }];
-  const seen = new Set<string>();
-  for (let index = 0; index < folders.length;) {
-    const batch = folders.slice(index, index + concurrency);
-    index += batch.length;
+  const files = new Map<string, Entry>(), folders = [{ folder: root, relative: "" }], seen = new Set<string>();
+  for (let i = 0; i < folders.length;) {
+    const batch = folders.slice(i, i + concurrency);
+    i += batch.length;
     await mapConcurrent(batch, concurrency, async ({ folder, relative }) => {
-      const result = await client.list(folder);
-      for (const entry of result.entries) {
+      for (const entry of (await client.list(folder)).entries) {
         if (!entry.name || entry.name === "." || entry.name === ".." || /[\\/\x00-\x1f]/.test(entry.name) ||
-          (process.platform === "win32" && entry.name.includes(":")))
-          throw new Error("Unsafe remote filename");
-        const name = relative ? relative + "/" + entry.name : entry.name;
-        const expected = (folder === "/" ? "/" : folder + "/") + entry.name;
+            (process.platform === "win32" && entry.name.includes(":"))) throw new Error("Unsafe remote filename");
+        const name = relative ? `${relative}/${entry.name}` : entry.name;
+        const expected = (folder === "/" ? "/" : `${folder}/`) + entry.name;
         if (entry.path !== expected || seen.has(name)) throw new Error("Invalid remote entry path");
         seen.add(name);
         if (ignored(name)) continue;
@@ -89,11 +103,7 @@ export async function scanRemoteFiles(
 /** Start both lanes immediately, drain both, preserve the first observed failure. */
 export async function discoverTogether<A, B>(local: () => Promise<A>, remote: () => Promise<B>): Promise<[A, B]> {
   let failed = false, failure: unknown;
-  const capture = <T>(work: () => Promise<T>) => Promise.resolve().then(work).catch((error) => {
-    if (!failed) failure = error;
-    failed = true;
-    throw error;
-  });
+  const capture = <T>(work: () => Promise<T>) => Promise.resolve().then(work).catch((e) => { if (!failed) failure = e; failed = true; throw e; });
   const results = await Promise.allSettled([capture(local), capture(remote)]);
   if (failed) throw failure;
   return [(results[0] as PromiseFulfilledResult<A>).value, (results[1] as PromiseFulfilledResult<B>).value];
@@ -105,27 +115,16 @@ export function checkpointWriter(write: () => Promise<void>) {
   return () => {
     requested++;
     if (running) return running;
-    const completion = new Promise<void>((resolve, reject) => {
+    return (running = new Promise<void>((resolve, reject) => {
       queueMicrotask(async () => {
         try {
           for (;;) {
             const version = requested;
             await write();
-            if (version === requested) {
-              // Retire synchronously with the last generation check. A later
-              // caller must start a successor, even before this promise settles.
-              running = undefined;
-              resolve();
-              return;
-            }
+            if (version === requested) { running = undefined; resolve(); return; }
           }
-        } catch (error) {
-          running = undefined;
-          reject(error);
-        }
+        } catch (error) { running = undefined; reject(error); }
       });
-    });
-    running = completion;
-    return completion;
+    }));
   };
 }

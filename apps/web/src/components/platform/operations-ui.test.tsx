@@ -1,18 +1,19 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { OperationsControls } from "./OperationsControls";
-import { OperationsIndexing } from "./OperationsIndexing";
-import { OperationsBackground } from "./OperationsBackground";
-import { OperationsUploads } from "./OperationsUploads";
-import { BudgetTokenPage, OperationsBudgets } from "./OperationsBudgets";
-import { OperationsRetention } from "./OperationsRetention";
-import { OperationsObservability } from "./OperationsObservability";
 import {
+  BudgetTokenPage,
   MoreOperations,
   OperationFeedback,
+  OperationsBackground,
+  OperationsBudgets,
+  OperationsControls,
+  OperationsIndexing,
+  OperationsObservability,
+  OperationsRetention,
+  OperationsUploads,
   OperationTable,
   toggleOperationSelection,
-} from "./OperationsShared";
+} from "./OperationsControls";
 import type { OperationsClient } from "~/lib/browser-operations";
 import type { BudgetTokenSummary } from "@agfs/contracts";
 

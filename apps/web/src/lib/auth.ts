@@ -1,8 +1,7 @@
 import { cimd } from "@better-auth/cimd";
-import { fetchClientMetadataResource } from "./cimd-network";
 import { mcp } from "@better-auth/mcp";
 import { jwt } from "better-auth/plugins";
-import { requestContext } from "./request-context";
+import { requestContext } from "./http";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
@@ -103,3 +102,11 @@ export const auth = new Proxy({} as ReturnType<typeof createAuth>, {
     return Reflect.get((instance ??= createAuth()), key);
   },
 });
+
+export async function fetchClientMetadataResource(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const service = getBindings().CIMD_EGRESS;
+  if (!service) throw new Error("CIMD egress is not configured");
+  const request = new Request(input, { ...init, redirect: "manual" }), headers = new Headers();
+  for (const key of ["accept", "if-none-match", "if-modified-since"]) { const v = request.headers.get(key); if (v) headers.set(key, v); }
+  return service.fetch("http://metadata/fetch?" + new URLSearchParams({ url: request.url }), { method: request.method, headers, redirect: "manual", signal: request.signal });
+}

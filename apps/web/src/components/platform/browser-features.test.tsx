@@ -1,17 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { browserFeatures } from "~/lib/browser-feature-catalog";
+import { browserFeatures } from "~/lib/tool-catalogs";
 import { runRecordTool } from "~/lib/browser-record-tools";
 import { runTableTool } from "~/lib/browser-table-tools";
 import { runDocumentTool } from "~/lib/browser-document-tools";
-import { createLatestBrowserRead } from "~/lib/latest-browser-read";
+import { createLatestBrowserRead } from "~/lib/browser-helpers";
 import {
   DataPreparationWorkbench,
   PreparationReview,
   preparationConfig,
   preparationContentType,
 } from "./DataPreparationWorkbench";
-import { saveBrowserText } from "~/lib/browser-text";
+import { saveBrowserText } from "~/lib/browser-helpers";
 import { resultPage } from "./ResultPage";
 
 const state = vi.hoisted(() => ({ hash: "" }));

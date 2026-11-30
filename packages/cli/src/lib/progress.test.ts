@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { summarizeFolderDownload } from "./progress";
+import { summarizeFolderDownload } from "./format";
 
 describe("summarizeFolderDownload", () => {
   it("uses the singular noun for one file", () => {

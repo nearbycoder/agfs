@@ -2,10 +2,7 @@ import { z } from "zod";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]+$/).min(1).max(128);
 const bytes = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
-// SHA-256 scope (64), three separators, two safe-integer timestamps (16 each),
-// and at most 4096 UTF-16 code units encoded as unpadded base64url. Path cursors
-// store only the suffix relative to the requested scope, keeping generated POST
-// bodies within the existing 16 KiB JSON envelope even at maximum UTF-8 paths.
+// SHA-256 scope + 3 separators + two safe-integer timestamps + base64url(<=4096 UTF-16 suffix).
 export const OPERATIONS_CURSOR_MAX_LENGTH = 64 + 3 + 16 * 2 + 4 * Math.ceil(4096 * 2 / 3);
 const cursor = z.string().max(OPERATIONS_CURSOR_MAX_LENGTH).optional();
 const path = z.string().min(1).max(4096).startsWith("/");
@@ -14,8 +11,7 @@ const ids = (max: number) => z.array(id).min(1).max(max).refine((v) => new Set(v
 export const indexingPolicySchema = z.object({ mode: z.enum(["content", "metadata"]), maxTextBytes: bytes.max(1048576) }).strict();
 export const backgroundPolicySchema = z.object({ indexingPaused: z.boolean(), webhooksPaused: z.boolean() }).strict();
 export const indexDiagnosticsSchema = z.object({ path: path.default("/"), state: z.enum(["all", "pending", "failed", "current"]).default("all"), cursor });
-export const reindexPlanSchema = z.object({ path, failedOnly: z.boolean().default(false), dryRun: z.boolean().default(true), cursor,
-  reviewToken: z.string().min(1).max(512).optional() }).strict();
+export const reindexPlanSchema = z.object({ path, failedOnly: z.boolean().default(false), dryRun: z.boolean().default(true), cursor, reviewToken: z.string().min(1).max(512).optional() }).strict();
 export const failureRetrySchema = z.object({ ids: ids(20) }).strict();
 export const uploadInventorySchema = z.object({ path: path.default("/"), status: z.enum(["active", "pending", "completing", "expired", "committed"]).default("active"), tokenId: id.optional(), before: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), cursor });
 export const abandonUploadsSchema = z.object({ ids: ids(20), dryRun: z.boolean().default(true) }).strict();
@@ -79,7 +75,6 @@ export interface BudgetPreflightResult {
   resetsAt: string; constraints: string;
 }
 export interface BudgetBatchResult { updated: string[] }
-/** Non-revoked tokens, including paused/expired tokens, matching the legacy selector. */
 export interface BudgetTokenSummary {
   id: string; label: string; pathPrefix: string; paused: boolean;
   storageLimit: number | null; uploadLimit: number | null; operationLimit: number | null;
@@ -89,7 +84,6 @@ export interface OperationMetricsResult {
   from: number; through: number; bucketMinutes: 5 | 15 | 60; retentionDays: 7;
   results: Array<{ at: number; requests: number; errors: number; rejections: number; averageMs: number | null }>;
 }
-/** Additional fields on existing /platform/health alert records. visible is SQLite 0/1. */
 export interface AlertAttention {
   acknowledgedAt: number | null; acknowledgedBy: string | null; note: string | null;
   snoozedUntil: number | null; visible: 0 | 1;

@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { RunsPage } from "~/components/platform/RunsPage";
-import { normalizeRunSelection } from "~/lib/run-workflows";
+import { normalizeRunSelection } from "~/lib/browser-helpers";
 export const Route = createFileRoute("/app/runs")({
   validateSearch: (
     search: Record<string, unknown>,

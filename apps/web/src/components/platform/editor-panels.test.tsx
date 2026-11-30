@@ -1,12 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
-import { TextCleanup } from "./TextCleanup";
-import { TextReplace } from "./TextReplace";
-import { cleanText } from "~/lib/text-cleanup";
-import { textReplacement } from "~/lib/text-replace";
+import { TextCleanup, TextReplace } from "./TextEditor";
+import { cleanText, textReplacement } from "~/lib/text-tools";
 
-vi.mock("~/lib/text-cleanup", () => ({ cleanText: vi.fn() }));
-vi.mock("~/lib/text-replace", () => ({ textReplacement: vi.fn() }));
+vi.mock("~/lib/text-tools", () => ({ cleanText: vi.fn(), textReplacement: vi.fn() }));
 
 afterEach(() => vi.restoreAllMocks());
 
