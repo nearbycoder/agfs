@@ -1,14 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { buildObjectKey, normalizeAgfsPath, parseTtl, verifyHash, hashSecret } from "./utils";
+import { buildObjectKey, getBaseName, getParentPath, normalizeAgfsPath, parseTtl, verifyHash, hashSecret } from "./utils";
 
 describe("normalizeAgfsPath", () => {
   it("normalizes slashes and roots paths", () => {
     expect(normalizeAgfsPath("screenshots///shot.png")).toBe("/screenshots/shot.png");
     expect(normalizeAgfsPath("/")).toBe("/");
+    expect(normalizeAgfsPath("/docs/2026/report.md")).toBe("/docs/2026/report.md");
+    expect(normalizeAgfsPath("/docs/ report.md /")).toBe("/docs/report.md");
+    expect(getParentPath("/docs/2026/report.md")).toBe("/docs/2026");
+    expect(getParentPath("/report.md")).toBe("/");
+    expect(getParentPath("/")).toBeNull();
+    expect(getBaseName("/docs/2026/report.md")).toBe("report.md");
+    expect(getBaseName("/")).toBe("/");
   });
 
   it("rejects relative segments", () => {
     expect(() => normalizeAgfsPath("../secret.txt")).toThrow(/Relative path segments/);
+    expect(() => normalizeAgfsPath("/a/\u0000/..")).toThrow(/Relative path segments/);
   });
 
   it("rejects control characters and backslashes", () => {

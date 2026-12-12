@@ -3,6 +3,15 @@ import { boundedText, compareDecimal, decimal, exactKey, exactOutput, FEATURE_BY
 
 const LIMIT_NODES_ERR = "Output exceeds 10,000 values or 40 nesting levels. Narrow the preview.";
 const LIMIT_BYTES_ERR = "Output exceeds 256 KiB. Use fewer records or fields.";
+const ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
+const PATCH_OPS = ["add", "remove", "replace", "test", "copy", "move"] as const;
+const JSON_TYPES = ["null", "boolean", "number", "string", "array", "object"] as const;
+const SCALAR_RANK: Record<string, number> = { null: 0, boolean: 1, number: 2, string: 3 };
+
+function hasAnyKey(obj: Record<string, JsonValue>): boolean {
+  for (const _ in obj) return true;
+  return false;
+}
 
 function required(root: JsonValue, path: string[], tick: Budget, context = "Record") {
   tick(path.length + 1);
@@ -68,7 +77,7 @@ export function previewJsonPatch(source: string, patchSource: string) {
     const parent = required(root, path.slice(0, -1), tick, "Parent"), key = path.at(-1)!;
     if (Array.isArray(parent)) {
       const append = key === "-" && mode === "add";
-      if (!append && !/^(0|[1-9]\d*)$/.test(key)) throw new Error("Array paths need canonical indices; '-' is allowed only for add.");
+      if (!append && !ARRAY_INDEX_RE.test(key)) throw new Error("Array paths need canonical indices; '-' is allowed only for add.");
       const idx = append ? parent.length : Number(key);
       if (!Number.isSafeInteger(idx) || idx > parent.length || (mode !== "add" && idx === parent.length))
         throw new Error("Array index is outside the document.");
@@ -91,13 +100,13 @@ export function previewJsonPatch(source: string, patchSource: string) {
       if (mode === "remove") {
         const rem = walkTree(parent[key], path.length, false);
         delete parent[key];
-        totalNodes -= rem.nodes; totalBytes -= rem.bytes + jsonStringBytes(key) + 1 + (Object.keys(parent).length > 0 ? 1 : 0);
+        totalNodes -= rem.nodes; totalBytes -= rem.bytes + jsonStringBytes(key) + 1 + (hasAnyKey(parent) ? 1 : 0);
       } else if (existed) {
         const old = walkTree(parent[key], path.length, false);
         checkBounds(totalNodes - old.nodes + added!.nodes, totalBytes - old.bytes + added!.bytes);
         parent[key] = value!;
       } else {
-        const overhead = jsonStringBytes(key) + 1 + (Object.keys(parent).length > 0 ? 1 : 0);
+        const overhead = jsonStringBytes(key) + 1 + (hasAnyKey(parent) ? 1 : 0);
         checkBounds(totalNodes + added!.nodes, totalBytes + added!.bytes + overhead);
         parent[key] = value!;
       }
@@ -108,7 +117,7 @@ export function previewJsonPatch(source: string, patchSource: string) {
     try {
       if (!isObject(opObj) || typeof opObj.op !== "string" || typeof opObj.path !== "string")
         throw new Error("Each operation needs string op and path fields.");
-      const op = requireChoice(opObj.op, ["add", "remove", "replace", "test", "copy", "move"], "patch operation");
+      const op = requireChoice(opObj.op, PATCH_OPS, "patch operation");
       const path = pointerSegments(opObj.path);
       if (op === "add" || op === "replace" || op === "test") {
         if (!Object.hasOwn(opObj, "value")) throw new Error("This operation requires a value field.");
@@ -182,24 +191,28 @@ export function runRecordTool(id: string, input: string, secondary: string, opti
     source.forEach((rec, i) => {
       const key = required(rec, path, tick, `Record ${i + 1}`);
       if (Array.isArray(key) || isObject(key)) throw new Error(`Record ${i + 1}: choose a scalar grouping field.`);
-      const identity = exactKey(key, tick), g = groups.get(identity) ?? { key, records: [] };
-      g.records.push(rec); groups.set(identity, g);
+      const identity = exactKey(key, tick);
+      let g = groups.get(identity);
+      if (!g) { g = { key, records: [] }; groups.set(identity, g); }
+      g.records.push(rec);
     });
     output = [...groups.values()];
     summary = `${source.length} records in ${groups.size} groups. First-seen key literals and group order are preserved.`;
   } else if (id === "record-sort") {
     requireChoice(options.direction, ["asc", "desc"], "sort direction");
-    const path = pointerSegments(options.pointer ?? ""), order = ["null", "boolean", "number", "string"];
+    const path = pointerSegments(options.pointer ?? "");
     const rows = source.map((record, index) => {
       const value = required(record, path, tick, `Record ${index + 1}`), kind = jsonKind(value);
-      if (!order.includes(kind)) throw new Error("Sort keys must be scalar values.");
-      return { record, value, kind, index, number: value instanceof JsonNumber ? decimal(value.raw) : null };
+      const kindRank = SCALAR_RANK[kind];
+      if (kindRank === undefined) throw new Error("Sort keys must be scalar values.");
+      return { record, value, kindRank, index, number: value instanceof JsonNumber ? decimal(value.raw) : null };
     });
+    const desc = options.direction === "desc";
     rows.sort((a, b) => {
       tick();
-      let res = order.indexOf(a.kind) - order.indexOf(b.kind);
+      let res = a.kindRank - b.kindRank;
       if (!res) res = a.number && b.number ? compareDecimal(a.number, b.number) : a.value === b.value ? 0 : a.value! < b.value! ? -1 : 1;
-      return (options.direction === "desc" ? -res : res) || a.index - b.index;
+      return (desc ? -res : res) || a.index - b.index;
     });
     output = rows.map((r) => r.record);
     summary = `${source.length} records sorted. Equal keys keep source order; numbers are compared without rounding.`;
@@ -220,7 +233,7 @@ export function runRecordTool(id: string, input: string, secondary: string, opti
     const compiled = rules.map((r, i) => {
       if (!isObject(r) || typeof r.pointer !== "string" || typeof r.type !== "string" || (Object.hasOwn(r, "required") && typeof r.required !== "boolean"))
         throw new Error(`Rule ${i + 1}: use string pointer/type and boolean required.`);
-      requireChoice(r.type, ["null", "boolean", "number", "string", "array", "object"], "JSON type");
+      requireChoice(r.type, JSON_TYPES, "JSON type");
       return { pointer: r.pointer, path: pointerSegments(r.pointer), type: r.type, required: r.required !== false };
     });
     const findings: string[][] = [], entries = reportArray();

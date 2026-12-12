@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { accountSummarySchema, type AccountSummary } from "@agfs/contracts";
 import { Link, Outlet, useLocation, useNavigate } from "@tanstack/react-router";
 import { BookOpen, Bot, FileCheck, Folder, Gauge, HardDrive, KeyRound, Link2, LogOut, Menu, Play, Search, ShieldCheck, Star, Users, Webhook, X, type LucideIcon } from "lucide-react";
@@ -51,8 +51,16 @@ function CommandPalette({ navigation }: { navigation: Command[] }) {
     return () => { window.clearTimeout(timer); c.abort(); };
   }, [isOpen, needle]);
 
+  const indexedCommands = useMemo(
+    () => [...navigation, ...TOOL_COMMANDS].map((c) => ({ command: c, search: (c.label + " " + (c.keywords ?? "")).toLowerCase() })),
+    [navigation],
+  );
   const currentRemote = isOpen && remote?.query === needle ? remote : null;
-  const commands = [...[...navigation, ...TOOL_COMMANDS].filter((c) => (c.label + " " + (c.keywords ?? "")).toLowerCase().includes(needle.toLowerCase())), ...(currentRemote?.commands ?? [])];
+  const commands = useMemo(() => {
+    const lower = needle.toLowerCase();
+    const local = lower ? indexedCommands.filter((c) => c.search.includes(lower)).map((c) => c.command) : indexedCommands.map((c) => c.command);
+    return currentRemote?.commands.length ? [...local, ...currentRemote.commands] : local;
+  }, [indexedCommands, needle, currentRemote]);
   const selected = Math.min(active, Math.max(0, commands.length - 1));
   const open = () => { setRemote(null); setIsOpen(true); setQuery(""); setActive(0); dialog.current?.showModal(); input.current?.focus(); };
   useEffect(() => {
@@ -132,8 +140,13 @@ export function AppShell() {
     } catch (e) { setError(e instanceof Error ? e.message : "Could not switch workspace"); setSwitching(false); }
   }
   const ratio = account ? Math.min(100, (100 * account.storageUsedBytes) / Math.max(1, account.storageLimitBytes)) : 0;
-  const advancedOpen = GROUPS.slice(1).some((g) => g.items.some((i) => location.pathname.startsWith(i.href)));
-  const activeGroup = GROUPS.find((g) => g.items.some((i) => location.pathname.startsWith(i.href)));
+  const { advancedOpen, activeGroup, activeLabel } = useMemo(() => {
+    const p = location.pathname;
+    const adv = GROUPS.slice(1).some((g) => g.items.some((i) => p.startsWith(i.href)));
+    const grp = GROUPS.find((g) => g.items.some((i) => p.startsWith(i.href)));
+    const lbl = NAVIGATION.find((i) => p.startsWith(i.href))?.label ?? "Workspace";
+    return { advancedOpen: adv, activeGroup: grp, activeLabel: lbl };
+  }, [location.pathname]);
   const renderGroup = (g: (typeof GROUPS)[number]) => (
     <div key={g.label}>
       <p className="workspace-nav-label">{g.heading}</p>
@@ -189,7 +202,7 @@ export function AppShell() {
           <Button size="icon" variant="ghost" className="lg:hidden" aria-label="Open navigation" onClick={() => mobileNav.current?.showModal()}><Menu /></Button>
           <span className="hidden text-xs text-muted-foreground sm:inline">{activeGroup?.label}</span>
           <span className="hidden text-border sm:inline">/</span>
-          <span className="truncate text-sm font-medium">{NAVIGATION.find((i) => location.pathname.startsWith(i.href))?.label ?? "Workspace"}</span>
+          <span className="truncate text-sm font-medium">{activeLabel}</span>
         </div>
         <div className="flex items-center gap-2">
           <CommandPalette navigation={NAVIGATION} />

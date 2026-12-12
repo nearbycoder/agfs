@@ -7,21 +7,41 @@ import { first, rows } from "./platform-db";
 import { ALL_PERMISSIONS, authorize, type Permission } from "./sql-helpers";
 
 export const rolePermissions: Record<string, Permission[]> = { owner: ALL_PERMISSIONS, editor: ["read", "write", "delete", "share"], viewer: ["read"] };
+const rolePermissionSets: Record<string, Set<Permission>> = {
+  owner: new Set(ALL_PERMISSIONS),
+  editor: new Set(["read", "write", "delete", "share"]),
+  viewer: new Set(["read"]),
+};
 export const actorId = (auth: RequestAuth) => auth.actor?.id ?? auth.user.id;
+
+function readCookieValue(header: string | null, name: string): string | undefined {
+  if (!header) return undefined;
+  const needle = `${name}=`;
+  let pos = 0;
+  while (pos < header.length) {
+    while (pos < header.length && header.charCodeAt(pos) <= 32) pos++;
+    const semi = header.indexOf(";", pos);
+    const end = semi === -1 ? header.length : semi;
+    if (header.startsWith(needle, pos)) return header.slice(pos + needle.length, end).trim();
+    if (semi === -1) break;
+    pos = semi + 1;
+  }
+  return undefined;
+}
 
 export async function selectNamespace(request: Request, auth: RequestAuth): Promise<RequestAuth> {
   const actor = auth.actor ?? auth.user, explicit = request.headers.get("x-agfs-workspace");
-  const selectedCookie = request.headers.get("cookie")?.split(";").map((v) => v.trim()).find((v) => v.startsWith("agfs_workspace="))?.slice(15);
+  const selectedCookie = auth.authSource === "api-token" || explicit ? undefined : readCookieValue(request.headers.get("cookie"), "agfs_workspace");
   const workspaceId = auth.authSource === "api-token" ? auth.workspaceId : (explicit ?? selectedCookie);
   if (auth.authSource === "api-token" && explicit && explicit !== (workspaceId ?? "personal"))
     throw errorResponse(403, "This token belongs to a different workspace");
   if (!workspaceId || workspaceId === "personal") return { ...auth, actor };
   const member = await first(sql`SELECT w.*, m.role, u.email AS billing_email FROM workspaces w JOIN workspace_members m ON m.workspace_id=w.id JOIN user u ON u.id=w.created_by WHERE w.id=${workspaceId} AND m.user_id=${actor.id}`);
   if (!member) throw errorResponse(403, "Workspace membership required");
-  const allowed = rolePermissions[member.role] ?? [];
+  const allowed = rolePermissionSets[member.role];
   return {
     ...auth, actor, workspaceId, workspaceRole: member.role, workspacePaused: !!member.paused,
-    permissions: (auth.permissions ?? ALL_PERMISSIONS).filter((p) => allowed.includes(p)),
+    permissions: allowed ? (auth.permissions ?? ALL_PERMISSIONS).filter((p) => allowed.has(p)) : [],
     user: { ...actor, id: workspaceId, email: member.billing_email },
   };
 }
@@ -88,10 +108,16 @@ export async function updateMember(auth: RequestAuth, userId: string, role: "edi
   return { ok: true };
 }
 
+async function resolveOwnerStorageLimit(user: { id: string; email: string }): Promise<number> {
+  const account = await import("./account");
+  if (Object.hasOwn(account, "getStoragePlanLimitForUser")) return account.getStoragePlanLimitForUser(user);
+  return (await account.getAccountSummaryForUser(user)).storageLimitBytes;
+}
+
 export async function updateWorkspace(auth: RequestAuth, input: { name: string; paused: boolean; storageLimit: number }) {
   await requireWorkspaceOwner(auth);
-  const summary = await (await import("./account")).getAccountSummaryForUser({ ...auth.user, id: actorId(auth) });
-  if (input.storageLimit > summary.storageLimitBytes) throw errorResponse(400, "Workspace budget cannot exceed the account plan");
+  const storageLimitBytes = await resolveOwnerStorageLimit({ ...auth.user, id: actorId(auth) });
+  if (input.storageLimit > storageLimitBytes) throw errorResponse(400, "Workspace budget cannot exceed the account plan");
   await rows(sql`UPDATE workspaces SET name=${input.name},paused=${input.paused ? 1 : 0},storage_limit=${input.storageLimit} WHERE id=${auth.workspaceId}`);
   return { ok: true };
 }
@@ -135,11 +161,11 @@ export async function acceptTransfer(auth: RequestAuth) {
   const actor = actorId(auth);
   const t = await first(sql`SELECT * FROM ownership_transfers WHERE workspace_id=${auth.workspaceId} AND to_id=${actor} AND expires_at>${Date.now()}`);
   if (!t) throw errorResponse(404, "Transfer missing or expired");
-  const summary = await (await import("./account")).getAccountSummaryForUser(auth.actor ?? auth.user);
-  const guard = sql`EXISTS(SELECT 1 FROM ownership_transfers t JOIN workspaces w ON w.id=t.workspace_id WHERE t.workspace_id=${auth.workspaceId} AND t.from_id=${t.from_id} AND t.to_id=${actor} AND t.expires_at>${Date.now()} AND w.created_by=t.from_id) AND (SELECT count(*) FROM workspace_members WHERE workspace_id=${auth.workspaceId} AND user_id IN (${actor},${t.from_id}))=2 AND (SELECT count(*) FROM workspaces WHERE created_by=${actor})<10 AND (SELECT coalesce(sum(size),0) FROM object_usage WHERE owner_id=${auth.workspaceId})<=${summary.storageLimitBytes}`;
+  const storageLimitBytes = await resolveOwnerStorageLimit(auth.actor ?? auth.user);
+  const guard = sql`EXISTS(SELECT 1 FROM ownership_transfers t JOIN workspaces w ON w.id=t.workspace_id WHERE t.workspace_id=${auth.workspaceId} AND t.from_id=${t.from_id} AND t.to_id=${actor} AND t.expires_at>${Date.now()} AND w.created_by=t.from_id) AND (SELECT count(*) FROM workspace_members WHERE workspace_id=${auth.workspaceId} AND user_id IN (${actor},${t.from_id}))=2 AND (SELECT count(*) FROM workspaces WHERE created_by=${actor})<10 AND (SELECT coalesce(sum(size),0) FROM object_usage WHERE owner_id=${auth.workspaceId})<=${storageLimitBytes}`;
   const result = await atomicBatch([
     sql`UPDATE workspace_members SET role=CASE WHEN user_id=${actor} THEN 'owner' ELSE 'editor' END WHERE workspace_id=${auth.workspaceId} AND user_id IN (${actor},${t.from_id}) AND ${guard} RETURNING user_id`,
-    sql`UPDATE workspaces SET created_by=${actor},storage_limit=min(storage_limit,${summary.storageLimitBytes}) WHERE id=${auth.workspaceId} AND ${guard}`,
+    sql`UPDATE workspaces SET created_by=${actor},storage_limit=min(storage_limit,${storageLimitBytes}) WHERE id=${auth.workspaceId} AND ${guard}`,
     sql`DELETE FROM ownership_transfers WHERE workspace_id=${auth.workspaceId} AND EXISTS(SELECT 1 FROM workspaces WHERE id=${auth.workspaceId} AND created_by=${actor})`,
   ]);
   if (result[0].results.length !== 2) throw errorResponse(409, "Transfer changed or exceeds your account limits");

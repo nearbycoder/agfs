@@ -4,7 +4,7 @@ import { TableCell, TableHead, TableRow } from "~/components/ui/table";
 import { downloadText } from "~/lib/browser-helpers";
 import {
   compareJson, filterJsonl, inspectJson, jsonKind, jsonlRecords, jsonToCsv,
-  parseExactJson, resolvePointer, stringifyExactJson, visibleJsonNodes, type JsonValue,
+  parseExactJson, resolvePointer, stringifyExactJson, utf8Bytes, visibleJsonNodes, type JsonValue,
 } from "~/lib/json-tools";
 import { Field, platform, useAction } from "./shared";
 import { ActionStatus, copyText, DataTable, DELIMITERS, Pager, PreviewExport, SelectField, slicePage, TextToolSource, ToolSection } from "./TextTools";
@@ -73,7 +73,7 @@ export function JsonCompare() {
     try { return { changes: compareJson(left.value, right.value), error: "" }; }
     catch (e) { return { changes: [], error: e instanceof Error ? e.message : "Cannot compare" }; }
   }, [left, right]);
-  const filtered = result?.changes.filter((c) => filter === "all" || c.kind === filter) ?? [];
+  const filtered = useMemo(() => result?.changes.filter((c) => filter === "all" || c.kind === filter) ?? [], [result, filter]);
   const { pages, current, slice } = slicePage(filtered, page, 50);
   return (
     <ToolSection label="JSON structural comparison" hint="Compare two JSON documents by structure. Object key order is ignored; arrays compare by index. Number spelling is exact, so 1 and 1.0 are reported as different. Up to 2,000 changes and 1 MiB of comparison data.">
@@ -145,7 +145,7 @@ export function JsonPointer() {
       {result?.error ? <p role="alert">{result.error}</p> : null}
       {result?.text !== null && result?.text !== undefined ? (
         <>
-          <p role="status">Found {result.kind} · {new TextEncoder().encode(result.text).length} bytes</p>
+          <p role="status">Found {result.kind} · {utf8Bytes(result.text)} bytes</p>
           <PreviewExport
             text={result.text} filename="extracted-value.json" mime="application/json" downloadLabel="Download extracted JSON"
             note="Preview shows the first 12,000 characters. Copy and download contain the complete value." copyLabel="Copy extracted JSON" copyNotice="Extracted JSON copied." action={action}

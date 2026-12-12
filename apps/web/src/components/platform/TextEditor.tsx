@@ -5,7 +5,14 @@ import { Disclosure, DisclosureSummary } from "~/components/ui/disclosure";
 import { Select, SelectItem } from "~/components/ui/select";
 import { Textarea } from "~/components/ui/textarea";
 import { saveBrowserText } from "~/lib/browser-helpers";
+import { utf8Bytes } from "~/lib/json-tools";
 import { cleanText, createEditorIndex, editorPosition, lineRange, textReplacement, type CleanupOptions, type EditorIndex } from "~/lib/text-tools";
+
+function countLines(text: string): number {
+  let count = 1;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+  return count;
+}
 import { Field, platform, useAction } from "./shared";
 
 const initialCleanup: CleanupOptions = { trimTrailing: true, tabs: "keep", blankLines: "keep", lineEndings: "preserve", finalNewline: "preserve" };
@@ -42,8 +49,8 @@ export function TextCleanup({ value, onChange, disabled }: { value: string; onCh
     if (!open) return null;
     let output = dValue, error = "";
     try { output = cleanText(dValue, dOptions); } catch (e) { error = e instanceof Error ? e.message : "Could not clean text"; }
-    const encoder = new TextEncoder(), beforeBytes = encoder.encode(dValue).length;
-    return { value: output, error, beforeBytes, afterBytes: output === dValue ? beforeBytes : encoder.encode(output).length };
+    const beforeBytes = utf8Bytes(dValue);
+    return { value: output, error, beforeBytes, afterBytes: output === dValue ? beforeBytes : utf8Bytes(output) };
   }, [open, dValue, dOptions]);
   const preview = (t: string) => { const c = t.slice(0, 4000); return showWhitespace ? c.replace(/ /g, "·").replace(/\t/g, "→").replace(/\r/g, "␍").replace(/\n/g, "↵\n") : c; };
   return (
@@ -178,6 +185,7 @@ type EditorDocument = { path: string; text: string; etag: string | null; content
 export function TextEditor() {
   const [path, setPath] = useState(""), [doc, setDoc] = useState<EditorDocument | null>(null), [text, setText] = useState(""), [wrap, setWrap] = useState(true);
   const editor = useRef<HTMLTextAreaElement>(null), action = useAction(), dirty = !!doc && (text !== doc.text || !!doc.isNew);
+  const textStats = useMemo(() => ({ bytes: utf8Bytes(text), lines: countLines(text) }), [text]);
   useBlocker({ shouldBlockFn: () => dirty && !window.confirm("Discard unsaved edits and leave this page?"), enableBeforeUnload: dirty, disabled: !dirty });
   const discard = () => !dirty || window.confirm("Discard unsaved text edits?");
   return (
@@ -205,7 +213,7 @@ export function TextEditor() {
             File contents
             <Textarea ref={editor} wrap={wrap ? "soft" : "off"} className="font-mono text-sm" rows={18} value={text} readOnly={!doc.canEdit || action.busy} onChange={(e) => setText(e.target.value)} spellCheck={false} />
           </label>
-          <p className="text-xs text-muted-foreground">{new TextEncoder().encode(text).length.toLocaleString()} / 262,144 bytes · {text.split("\n").length} lines{dirty ? " · Unsaved edits" : ""}</p>
+          <p className="text-xs text-muted-foreground">{textStats.bytes.toLocaleString()} / 262,144 bytes · {textStats.lines} lines{dirty ? " · Unsaved edits" : ""}</p>
           <div className="flex flex-wrap gap-3">
             <Button disabled={!doc.canEdit || action.busy || !dirty} onClick={() => void action.run(async () => {
               const res = await saveBrowserText(doc.path, text, doc.etag, doc.contentType);

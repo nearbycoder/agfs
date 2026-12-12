@@ -4,30 +4,37 @@ import type { FsTreeNode } from "@agfs/contracts";
 
 export interface FlattenedTree { directories: string[]; files: Array<{ path: string; relativePath: string }> }
 
+const UNSAFE_NAME_RE = /[\\/:\u0000-\u001f\u007f]/;
+
 function validateName(name: string): string {
-  if (!name || name === "." || name === ".." || /[\\/:\u0000-\u001f\u007f]/.test(name)) throw new Error("Unsafe remote filename");
+  if (!name || name === "." || name === ".." || UNSAFE_NAME_RE.test(name)) throw new Error("Unsafe remote filename");
   return name;
 }
 
 export function getRemoteLeafName(remotePath: string): string {
   const normalized = remotePath.replace(/\/+$/, "");
   if (!normalized || normalized === "/") return "agfs-root";
-  return validateName(normalized.split("/").filter(Boolean).at(-1) ?? "agfs-root");
+  return validateName(normalized.slice(normalized.lastIndexOf("/") + 1) || "agfs-root");
 }
 
 export function flattenTree(nodes: FsTreeNode[]): FlattenedTree {
   const directories: string[] = [], files: Array<{ path: string; relativePath: string }> = [], seen = new Set<string>();
-  const walk = (items: FsTreeNode[], parent: string[]) => {
-    for (const item of items) {
-      const segments = [...parent, validateName(item.name)], relativePath = segments.join("/");
-      const key = process.platform === "win32" ? relativePath.toLowerCase() : relativePath;
+  const isWin = process.platform === "win32";
+  const segments: string[] = [];
+  const walk = (items: FsTreeNode[]) => {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      segments.push(validateName(item.name));
+      const relativePath = segments.join("/");
+      const key = isWin ? relativePath.toLowerCase() : relativePath;
       if (seen.has(key)) throw new Error("Duplicate remote destination");
       seen.add(key);
-      if (item.kind === "folder") { directories.push(relativePath); walk((item.children ?? []) as FsTreeNode[], segments); }
+      if (item.kind === "folder") { directories.push(relativePath); walk((item.children ?? []) as FsTreeNode[]); }
       else files.push({ path: item.path, relativePath });
+      segments.pop();
     }
   };
-  walk(nodes, []);
+  walk(nodes);
   return { directories, files };
 }
 
@@ -46,11 +53,12 @@ export async function ensureDownloadDirectory(directory: string) {
   let current = path.parse(absolute).root;
   for (const segment of absolute.slice(current.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
-    if (!(await inspect(current))) {
+    let entry = await inspect(current);
+    if (!entry) {
       try { await mkdir(current, { mode: 0o700 }); }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+      entry = await inspect(current);
     }
-    const entry = await inspect(current);
     if (entry?.isSymbolicLink()) throw new Error("Refusing download through a symlink");
     if (!entry?.isDirectory()) throw new Error("Download parent is not a directory");
   }

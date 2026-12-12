@@ -6,6 +6,11 @@ _EXIT_CODES = {
     'budget': 8, 'cancelled': 130, 'timeout': 124, 'authorization': 3, 'not_found': 4,
     'conflict': 5, 'checkpoint_expired': 6, 'rate_limited': 7, 'service': 7, 'invalid_input': 2,
 }
+_BAD_PATH_RE = re.compile(r'[\\\x00-\x1f]')
+_ID_RE = re.compile(r'[A-Za-z0-9_-]+')
+_TS_RE = re.compile(r'[0-9]{1,16}')
+_SIG_V1_RE = re.compile(r'v1=[0-9a-f]{64}')
+_ETAG_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 
 class ResourceLimitError(Exception): pass
@@ -24,13 +29,13 @@ def _integer(value, name, minimum, maximum):
 
 
 def _path(value):
-    if not isinstance(value, str) or len(value) > 4096 or not value.startswith('/') or re.search(r'[\\\x00-\x1f]', value) or (value != '/' and any(p in ('', '.', '..') for p in value.split('/')[1:])):
+    if not isinstance(value, str) or len(value) > 4096 or not value.startswith('/') or _BAD_PATH_RE.search(value) or (value != '/' and any(p in ('', '.', '..') for p in value.split('/')[1:])):
         raise ValueError('Use a canonical absolute remote path without traversal')
     return value
 
 
 def _check_id(value, message):
-    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', value): raise ValueError(message)
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value): raise ValueError(message)
     return value
 
 
@@ -85,11 +90,11 @@ def verify_webhook(secret, raw_body, *, timestamp, signature, now_seconds=None, 
     _integer(max_bytes, 'max_bytes', 1, 8388608); _integer(tolerance_seconds, 'tolerance_seconds', 0, 3600)
     now = int(time.time()) if now_seconds is None else _integer(now_seconds, 'now_seconds', 0, 2**53 - 1)
     if (not isinstance(secret, str) or not secret or len(secret) > 4096 or not isinstance(raw_body, bytes) or len(raw_body) > max_bytes
-            or not isinstance(timestamp, str) or not re.fullmatch(r'[0-9]{1,16}', timestamp) or not isinstance(signature, str) or len(signature) > 160):
+            or not isinstance(timestamp, str) or not _TS_RE.fullmatch(timestamp) or not isinstance(signature, str) or len(signature) > 160):
         return False
     if int(timestamp) > 2**53 - 1 or abs(now - int(timestamp)) > tolerance_seconds: return False
     signatures = signature.split(',')
-    if len(signatures) > 2 or any(not re.fullmatch(r'v1=[0-9a-f]{64}', item) for item in signatures): return False
+    if len(signatures) > 2 or any(not _SIG_V1_RE.fullmatch(item) for item in signatures): return False
     expected = hmac.new(secret.encode(), timestamp.encode() + b'.' + raw_body, hashlib.sha256).hexdigest()
     valid = False
     for item in signatures: valid |= hmac.compare_digest(expected, item[3:])
@@ -107,8 +112,10 @@ def stage_draft(client, batch):
         if path == root or not path.startswith('/' if root == '/' else root + '/') or path in seen or c.get('operation') not in ('write', 'delete'):
             raise ValueError('Invalid or duplicate draft path')
         if c['operation'] == 'write' and not isinstance(c.get('content'), str): raise ValueError('Writes require text content')
-        if 'content' in c and (not isinstance(c['content'], str) or len(c['content'].encode('utf-16-le')) // 2 > 8192):
-            raise ValueError('Draft content exceeds 8192 UTF-16 code units')
+        if 'content' in c:
+            content = c['content']
+            if not isinstance(content, str) or len(content) > 8192 or (not content.isascii() and len(content.encode('utf-16-le')) // 2 > 8192):
+                raise ValueError('Draft content exceeds 8192 UTF-16 code units')
         if 'contentType' in c and (not isinstance(c['contentType'], str) or len(c['contentType']) > 255):
             raise ValueError('Invalid content type')
         seen.add(path)
@@ -149,7 +156,7 @@ def read_lines(client, path, *, checkpoint=None, max_bytes=8388608, max_line_byt
         cp = {f: checkpoint[f] for f in fields}
         if (type(cp['version']) is not int or cp['version'] != 1 or type(cp['origin']) is not str or cp['origin'] != client.base_url
                 or type(cp['path']) is not str or cp['path'] != path or type(cp['etag']) is not str
-                or not cp['etag'] or len(cp['etag']) > 256 or re.search(r'[\x00-\x1f\x7f]', cp['etag'])):
+                or not cp['etag'] or len(cp['etag']) > 256 or _ETAG_CTRL_RE.search(cp['etag'])):
             raise ValueError('Line checkpoint belongs to another origin or path')
         offset, line = _integer(cp['offset'], 'offset', 0, 20 * 1024**3), _integer(cp['line'], 'line', 0, 2**53 - 1)
         if (offset == 0) != (line == 0) or line > offset: raise ValueError('Inconsistent line checkpoint offset and line')

@@ -9,6 +9,7 @@ from .automation import (ResourceLimitError, WorkflowError, diagnose_error, veri
                          stage_draft, with_run, read_lines, read_json_lines)
 
 _UNSET = object()
+_UPLOAD_ID_RE = re.compile(r'upl_[\w-]+', re.ASCII)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -78,6 +79,7 @@ class AgfsClient:
         self._pool: list[http.client.HTTPConnection] = []
         self._pool_lock = threading.Lock()
         self.token, self.workspace, self.retries = token, workspace, min(5, max(0, retries))
+        self._static_auth = None if callable(token) else 'Bearer ' + token
 
     def _acquire_conn(self) -> tuple[http.client.HTTPConnection, bool]:
         with self._pool_lock:
@@ -106,7 +108,7 @@ class AgfsClient:
             raise ValueError('Invalid AGFS API path')
         req_headers = {'Connection': 'keep-alive', **(headers or {})}
         if authenticated:
-            req_headers['Authorization'] = 'Bearer ' + (self.token() if callable(self.token) else self.token)
+            req_headers['Authorization'] = 'Bearer ' + self.token() if callable(self.token) else (self._static_auth if self._static_auth is not None else 'Bearer ' + self.token)
             if self.workspace: req_headers['X-AGFS-Workspace'] = self.workspace
         if body is not None and 'Content-Length' not in req_headers and 'content-length' not in req_headers:
             req_headers['Content-Length'] = str(len(body))
@@ -190,7 +192,7 @@ class AgfsClient:
                 intent = self.json('/fs/upload-intents', 'POST', {'path': remote_path, 'contentType': content_type, 'size': 0, **condition})
                 target, upload_id = urllib.parse.urlsplit(intent['url']), intent['uploadId']
                 upload_path = '/api/v1/fs/uploads/' + urllib.parse.quote(upload_id, safe='') + '/blob'
-                if not re.fullmatch(r'upl_[\w-]+', upload_id, flags=re.ASCII) or target.username or target.password or target.path != upload_path or target.query or target.fragment:
+                if not _UPLOAD_ID_RE.fullmatch(upload_id) or target.username or target.password or target.path != upload_path or target.query or target.fragment:
                     raise ValueError('Unexpected upload capability')
                 with self.request(upload_path, 'PUT', b'', intent['headers'], authenticated=False) as response:
                     etag = response.headers.get('ETag', 'uploaded')
@@ -202,10 +204,10 @@ class AgfsClient:
             state = self.json('/fs/resumable', 'POST', {'path': remote_path, 'contentType': content_type, 'size': size, 'fingerprint': f'{size}:{first_digest}', **condition})
             completed, upload_id = resume_parts(state, size), state['uploadId']
             if state['status'] != 'completing':
-                parts, first, transferred = prepared_parts(file, size, first, first_digest, prefetch), None, 0
+                parts, first, transferred = prepared_parts(file, size, first, first_digest, prefetch, hash_parts=set(completed)), None, 0
                 try:
                     for number, chunk, digest in parts:
-                        if completed.get(number) != digest:
+                        if digest is None or completed.get(number) != digest:
                             with self.request(f'/api/v1/fs/resumable/{upload_id}/parts/{number}', 'PUT', chunk): pass
                         transferred += len(chunk)
                         if on_progress: on_progress(transferred)

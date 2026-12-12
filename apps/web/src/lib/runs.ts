@@ -5,7 +5,7 @@ import type { RequestAuth } from "./authz";
 import { requireResourceBindings } from "./bindings";
 import { errorResponse } from "./http";
 import { first, rows } from "./platform-db";
-import { authorize, page, pathRange, timeCursor } from "./sql-helpers";
+import { authorize, bytesToHex, page, pathRange, timeCursor } from "./sql-helpers";
 import { actorId } from "./workspaces";
 
 export async function createRun(auth: RequestAuth, input: { name: string; path: string; metadata: Record<string, string>; inputs: string[]; retentionDays?: number }) {
@@ -43,8 +43,8 @@ export async function getRun(auth: RequestAuth, id: string) {
   return run;
 }
 
-export async function finishRun(auth: RequestAuth, id: string) {
-  const run = await getRun(auth, id);
+export async function finishRun(auth: RequestAuth, id: string, preloadedRun?: Record<string, any>) {
+  const run = preloadedRun ?? (await getRun(auth, id));
   authorize(auth, "write", run.path_prefix);
   if (run.status === "completed") return { manifest: JSON.parse(run.manifest) };
   const inSubtree = pathRange(sql`path`, run.path_prefix, true);
@@ -61,7 +61,7 @@ export async function finishRun(auth: RequestAuth, id: string) {
         if (!obj || obj.etag !== a.etag) throw errorResponse(409, "An artifact changed; retry completing the run");
         verified[idx] = {
           path: a.path, size: a.size, etag: a.etag, contentType: a.content_type, updatedAt: a.updated_at,
-          checksum: obj.checksums.sha256 ? Array.from(new Uint8Array(obj.checksums.sha256), (b) => b.toString(16).padStart(2, "0")).join("") : null,
+          checksum: obj.checksums.sha256 ? bytesToHex(new Uint8Array(obj.checksums.sha256)) : null,
         };
       } catch (e) { if (!hasFailed) { hasFailed = true; failedErr = e; } }
     }

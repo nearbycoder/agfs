@@ -29,11 +29,14 @@ export function jsonKind(value: JsonValue) {
   return value === null ? "null" : value instanceof JsonNumber ? "number" : Array.isArray(value) ? "array" : typeof value;
 }
 
+const JSON_NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const INVALID_POINTER_ESCAPE_RE = /~(?![01])/;
+const ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
+
 export function parseExactJson(source: string): JsonValue {
   if (source.length > 262144 || utf8Bytes(source) > 262144) throw new Error("JSON input exceeds 256 KiB.");
   const len = source.length;
   let cursor = 0, values = 0;
-  const number = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
   const whitespace = () => {
     while (cursor < len) {
       const c = source.charCodeAt(cursor);
@@ -92,11 +95,11 @@ export function parseExactJson(source: string): JsonValue {
     if (code === 110 && source.startsWith("null", cursor)) { cursor += 4; return null; }
     if (code === 116 && source.startsWith("true", cursor)) { cursor += 4; return true; }
     if (code === 102 && source.startsWith("false", cursor)) { cursor += 5; return false; }
-    number.lastIndex = cursor;
-    const match = number.exec(source);
+    JSON_NUMBER_RE.lastIndex = cursor;
+    const match = JSON_NUMBER_RE.exec(source);
     if (!match) return invalid();
     if (match[0].length > 1024) throw new Error("JSON number tokens are limited to 1,024 characters.");
-    cursor = number.lastIndex;
+    cursor = JSON_NUMBER_RE.lastIndex;
     return new JsonNumber(match[0]);
   };
   const result = parse(0);
@@ -131,17 +134,18 @@ export function pointerSegments(pointer: string) {
   if (pointer === "") return [];
   if (!pointer.startsWith("/")) throw new Error("Use an empty pointer for root, or start with /.");
   return pointer.slice(1).split("/").map((part) => {
-    if (/~(?![01])/g.test(part)) throw new Error("Only ~0 and ~1 are valid pointer escapes.");
-    return part.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (INVALID_POINTER_ESCAPE_RE.test(part)) throw new Error("Only ~0 and ~1 are valid pointer escapes.");
+    return part.includes("~") ? part.replaceAll("~1", "/").replaceAll("~0", "~") : part;
   });
 }
 
 export function resolvePointerSegments(root: JsonValue, segments: readonly string[]): { found: true; value: JsonValue } | { found: false } {
   let current = root;
-  for (const segment of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
     if (current === null || typeof current !== "object" || current instanceof JsonNumber) return { found: false };
     if (Array.isArray(current)) {
-      if (!/^(0|[1-9]\d*)$/.test(segment) || !Object.hasOwn(current, segment)) return { found: false };
+      if (!ARRAY_INDEX_RE.test(segment) || !Object.hasOwn(current, segment)) return { found: false };
       current = current[Number(segment)];
     } else {
       if (!Object.hasOwn(current, segment)) return { found: false };
@@ -201,7 +205,16 @@ export function inspectJson(text: string) {
 
 export function visibleJsonNodes(nodes: JsonNode[], collapsed: ReadonlySet<string>, query = "") {
   const needle = query.toLowerCase();
-  if (needle) return nodes.filter((n) => (n.path + " " + n.label + " " + n.value).toLowerCase().includes(needle));
+  if (needle) {
+    const matched: JsonNode[] = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.path.toLowerCase().includes(needle) || n.label.toLowerCase().includes(needle) || n.value.toLowerCase().includes(needle) || (n.path + " " + n.label + " " + n.value).toLowerCase().includes(needle)) {
+        matched.push(n);
+      }
+    }
+    return matched;
+  }
   const visible: JsonNode[] = [];
   let hiddenBelow = Infinity;
   for (const node of nodes) {
@@ -267,14 +280,17 @@ export function jsonToCsv(value: JsonValue, delimiter = ",") {
   let cells = 0;
   function* rows() {
     yield headers;
+    const width = headers.length;
     for (const record of value as Record<string, JsonValue>[]) {
-      yield headers.map((key) => {
-        const v = record[key];
+      const row = new Array<string>(width);
+      for (let i = 0; i < width; i++) {
+        const v = record[headers[i]];
         const text = v === undefined ? "" : typeof v === "string" ? v : stringifyExactJson(v);
         cells += utf8Bytes(text) + 3;
         if (cells > 1048576) throw new Error("CSV output exceeds 1 MiB.");
-        return text;
-      });
+        row[i] = text;
+      }
+      yield row;
     }
   }
   return { text: exportCsv(rows(), delimiter), rows: value.length, headers };

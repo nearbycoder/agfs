@@ -35,6 +35,7 @@ import {
   createUploadIntent,
   deleteEntry,
   getEntryByPath,
+  getShareById,
   listEntries,
   listShares,
   mkdir,
@@ -82,6 +83,15 @@ const restoreInput = z.object({
 const shareInput = shareCreateRequestSchema.extend({
   approvedEtag: z.string().max(256).optional(),
 });
+const recoveryReasonSchema = z.enum(["trash", "version"]);
+const recoveryCursorSchema = z.string().regex(/^\d+:[a-zA-Z0-9_]+$/).max(256).optional();
+const recoveryIdSchema = z.string().min(1).max(128);
+const previewPathInput = z.object({ path: pathSchema });
+const BLOB_ROUTE_RE = /^\/api\/v1\/fs\/uploads\/([^/]+)\/blob$/;
+const COMMIT_ROUTE_RE = /^\/api\/v1\/fs\/uploads\/([^/]+)\/commit$/;
+const SHARE_ROUTE_RE = /^\/api\/v1\/shares\/([^/]+)$/;
+const TOKEN_ROUTE_RE = /^\/api\/v1\/tokens\/([^/]+)$/;
+const RESUMABLE_ROUTE_RE = /^\/api\/v1\/fs\/resumable\/([a-zA-Z0-9_-]+)(?:\/(complete|parts\/(\d+)))?$/;
 const ok = () => json(successResponseSchema.parse({ ok: true }));
 
 export async function putDirectUploadBlob(id: string, request: Request) {
@@ -132,7 +142,7 @@ export async function apiV1(request: Request): Promise<Response | null> {
       const body = await parseJson(request, devicePollRequestSchema);
       return json(await pollDeviceAuthorization(body.deviceCode));
     }
-    const blobMatch = /^\/api\/v1\/fs\/uploads\/([^/]+)\/blob$/.exec(path);
+    const blobMatch = BLOB_ROUTE_RE.exec(path);
     if (blobMatch) {
       if (method !== "PUT") return new Response(null, { status: 405 });
       return putDirectUploadBlob(decodeURIComponent(blobMatch[1]), request);
@@ -203,13 +213,13 @@ export async function apiV1(request: Request): Promise<Response | null> {
       auditOperation("upload.start", body.path);
       return json(await createUploadIntent(auth.user, body));
     }
-    const commitMatch = /^\/api\/v1\/fs\/uploads\/([^/]+)\/commit$/.exec(path);
+    const commitMatch = COMMIT_ROUTE_RE.exec(path);
     if (commitMatch && method === "POST") {
       const id = decodeURIComponent(commitMatch[1]);
       const body = await parseJson(request, uploadCommitRequestSchema);
       const upload = await authorizeUpload(auth, id);
       auditOperation("upload.commit", upload.path);
-      return json({ entry: await commitUpload(auth.user, id, body.etag) });
+      return json({ entry: await commitUpload(auth.user, id, body.etag, upload) });
     }
     if (path === "/api/v1/shares") {
       if (method === "GET")
@@ -222,10 +232,10 @@ export async function apiV1(request: Request): Promise<Response | null> {
         return json({ share: await createShare(auth.user.id, body.path, body.ttl, reviewedEtag) });
       }
     }
-    const shareMatch = /^\/api\/v1\/shares\/([^/]+)$/.exec(path);
+    const shareMatch = SHARE_ROUTE_RE.exec(path);
     if (shareMatch && method === "DELETE") {
       const id = decodeURIComponent(shareMatch[1]);
-      const share = (await listShares(auth.user.id)).find((s) => s.id === id);
+      const share = await getShareById(auth.user.id, id);
       if (!share) return new Response(null, { status: 404 });
       authorize(auth, "share", share.path);
       auditOperation("share.revoke", share.path);
@@ -241,7 +251,7 @@ export async function apiV1(request: Request): Promise<Response | null> {
         return json(await createApiTokenForUser(auth.user.id, { ...body, issuedBy: auth.actor?.id ?? auth.user.id }));
       }
     }
-    const tokenMatch = /^\/api\/v1\/tokens\/([^/]+)$/.exec(path);
+    const tokenMatch = TOKEN_ROUTE_RE.exec(path);
     if (tokenMatch && method === "DELETE") {
       authorize(auth, "manage");
       auditOperation("token.revoke");
@@ -254,14 +264,14 @@ export async function apiV1(request: Request): Promise<Response | null> {
       return json({ events: rows, nextCursor: rows.length === 100 && last ? `${last.createdAt.getTime()}:${last.id}` : null });
     }
     if (path === "/api/v1/recovery" && method === "GET") {
-      const reason = z.enum(["trash", "version"]).parse(url.searchParams.get("reason") ?? "trash");
-      const cursor = z.string().regex(/^\d+:[a-zA-Z0-9_]+$/).max(256).optional().parse(url.searchParams.get("cursor") ?? undefined);
+      const reason = recoveryReasonSchema.parse(url.searchParams.get("reason") ?? "trash");
+      const cursor = recoveryCursorSchema.parse(url.searchParams.get("cursor") ?? undefined);
       const items = await listRecovery(auth, reason, url.searchParams.get("path") ?? undefined, cursor);
       const last = items.at(-1);
       return json({ items, nextCursor: items.length === 200 && last ? `${last.retainedAt.getTime()}:${last.id}` : null });
     }
     if (path === "/api/v1/recovery" && method === "DELETE") {
-      const removedPath = await purgeRecovery(auth, z.string().min(1).max(128).parse(url.searchParams.get("id")));
+      const removedPath = await purgeRecovery(auth, recoveryIdSchema.parse(url.searchParams.get("id")));
       auditOperation("recovery.purge", removedPath);
       return json({ ok: true });
     }
@@ -272,7 +282,7 @@ export async function apiV1(request: Request): Promise<Response | null> {
       return json(result);
     }
     if (path === "/api/v1/fs/preview" && method === "POST") {
-      const input = await parseJson(request, z.object({ path: pathSchema }));
+      const input = await parseJson(request, previewPathInput);
       const result = await createPreview(auth, input.path);
       auditOperation("preview", input.path);
       return json(result);
@@ -283,14 +293,14 @@ export async function apiV1(request: Request): Promise<Response | null> {
       auditOperation("upload.start", input.path);
       return json(result);
     }
-    const resMatch = /^\/api\/v1\/fs\/resumable\/([a-zA-Z0-9_-]+)(?:\/(complete|parts\/(\d+)))?$/.exec(path);
+    const resMatch = RESUMABLE_ROUTE_RE.exec(path);
     if (resMatch) {
       const id = resMatch[1];
       if (!resMatch[2] && method === "GET") return json(await multipartStatus(auth, id));
       if (!resMatch[2] && method === "DELETE") { await abortMultipart(auth, id); return json({ ok: true }); }
       if (resMatch[2] === "complete" && method === "POST") {
         const upload = await authorizeUpload(auth, id);
-        const result = await completeMultipart(auth, id);
+        const result = await completeMultipart(auth, id, upload);
         auditOperation("upload.commit", upload.path);
         return json(result);
       }

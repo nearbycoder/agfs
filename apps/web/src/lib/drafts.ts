@@ -33,11 +33,15 @@ export async function listDrafts(auth: RequestAuth, cursor?: string) {
   return { drafts: result.results, nextCursor: result.nextCursor };
 }
 
+const textEncoder = new TextEncoder();
+
 export async function draftDetail(auth: RequestAuth, id: string) {
   const item = await draft(auth, id);
-  const changes = await rows(sql`SELECT * FROM draft_changes WHERE draft_id=${id} ORDER BY path`);
+  const [changes, comments] = await Promise.all([
+    rows(sql`SELECT * FROM draft_changes WHERE draft_id=${id} ORDER BY path`),
+    rows(sql`SELECT c.id,c.body,c.path,c.line,c.created_at,u.name AS author FROM draft_comments c JOIN user u ON u.id=c.actor_id WHERE c.draft_id=${id} ORDER BY c.created_at LIMIT 200`),
+  ]);
   for (const c of changes) authorize(auth, "read", c.path);
-  const comments = await rows(sql`SELECT c.id,c.body,c.path,c.line,c.created_at,u.name AS author FROM draft_comments c JOIN user u ON u.id=c.actor_id WHERE c.draft_id=${id} ORDER BY c.created_at LIMIT 200`);
   return { ...item, changes, comments } as Record<string, any> & { changes: Record<string, any>[] };
 }
 
@@ -101,19 +105,21 @@ export async function validateDraftPaths(auth: RequestAuth, changes: Record<stri
   }
 }
 
-export async function applyDraft(auth: RequestAuth, id: string) {
-  const item = await draftDetail(auth, id);
+export async function applyDraft(auth: RequestAuth, id: string, preloadedItem?: Record<string, any>) {
+  const item = preloadedItem ?? (await draft(auth, id));
   if (item.status !== "approved") throw errorResponse(409, "Draft requires approval");
-  const changes = item.changes;
+  const changes = await rows(sql`SELECT * FROM draft_changes WHERE draft_id=${id} ORDER BY path`);
+  for (const c of changes) authorize(auth, "read", c.path);
   await validateDraftPaths(auth, changes);
-  const writes = changes.filter((c) => c.operation === "write"), bucket = writes.length ? requireResourceBindings("FILES_BUCKET").FILES_BUCKET : null, encoder = new TextEncoder();
+  const writes = changes.filter((c) => c.operation === "write"), bucket = writes.length ? requireResourceBindings("FILES_BUCKET").FILES_BUCKET : null;
   const prepared = await Promise.all(writes.map(async (c) => {
-    const bytes = encoder.encode(c.content ?? "");
+    const bytes = textEncoder.encode(c.content ?? "");
     const intent = await createUploadIntent(auth.user, { path: c.path, contentType: c.content_type, size: bytes.length, prepareParents: false, ifMatch: c.base_exists ? c.base_etag : null });
     const object = await bucket!.put(intent.objectKey, bytes, { onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: c.content_type } });
     if (!object) throw errorResponse(409, "Draft upload changed; retry");
     return { change: c, uploadId: intent.uploadId, key: intent.objectKey, size: bytes.length, etag: object.etag ?? "uploaded" };
   }));
+  const preparedByPath = new Map(prepared.map((p) => [p.change.path, p]));
   const incoming = prepared.reduce((n, p) => n + p.size, 0), nonce = createAgfsId("apply"), at = Date.now();
   const decision = await getStorageWriteDecisionForUser({ user: auth.user, incomingSizeBytes: incoming });
   if (!decision.allowed) throw errorResponse(403, decision.message);
@@ -137,7 +143,7 @@ export async function applyDraft(auth: RequestAuth, id: string) {
         sql`DELETE FROM entries WHERE owner_id=${auth.user.id} AND path=${c.path} AND ${guard}`,
       );
     } else {
-      const p = prepared.find((x) => x.change.path === c.path)!;
+      const p = preparedByPath.get(c.path)!;
       statements.push(
         sql`INSERT INTO entries(id,owner_id,path,parent_path,name,kind,size,content_type,etag,r2_key,version_id,token_id,created_at,updated_at) SELECT ${createAgfsId("ent")},${auth.user.id},${c.path},${getParentPath(c.path)},${getBaseName(c.path)},'file',${p.size},${c.content_type},${p.etag},${p.key},${nonce},${auth.tokenId ?? null},${at},${at} WHERE ${guard} ON CONFLICT(owner_id,path) DO UPDATE SET size=excluded.size,content_type=excluded.content_type,etag=excluded.etag,r2_key=excluded.r2_key,version_id=excluded.version_id,token_id=excluded.token_id,updated_at=excluded.updated_at`,
         sql`UPDATE uploads SET status='committed',committed_at=${at} WHERE id=${p.uploadId} AND ${guard}`,

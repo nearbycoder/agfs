@@ -13,6 +13,9 @@ const EXIT_CODES: Record<string, number> = {
   checkpoint_expired: 6, rate_limited: 7, service: 7, invalid_input: 2, unsupported_platform: 9,
 };
 const ENTRY_FIELDS = ["id", "path", "name", "kind", "size", "etag", "contentType", "updatedAt"] as const;
+const REMOTE_PATH_BAD_RE = /[\\\x00-\x1f]/;
+const ENTRY_CTRL_RE = /[\x00-\x1f\x7f]/;
+const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 /** Safe to serialize: never includes request headers, tokens, URLs, or nested causes. */
 export function diagnoseError(error: unknown): ErrorDiagnostic {
@@ -54,7 +57,7 @@ function diagnostic(error: unknown): ErrorDiagnostic {
     : "failure";
   return {
     category, message: typeof e?.message === "string" ? e.message : "Operation failed",
-    ...(status === undefined ? {} : { status }), retryable: ["timeout", "rate_limited", "service"].includes(category),
+    ...(status === undefined ? {} : { status }), retryable: category === "timeout" || category === "rate_limited" || category === "service",
     exitCode: EXIT_CODES[category] ?? 1,
   };
 }
@@ -64,9 +67,19 @@ export function integer(value: number, name: string, min: number, max: number): 
   return value;
 }
 export function remotePath(value: string): string {
-  if (typeof value !== "string" || value.length > 4096 || !value.startsWith("/") || /[\\\x00-\x1f]/.test(value) ||
-      (value !== "/" && value.split("/").slice(1).some(s => !s || s === "." || s === "..")))
+  if (typeof value !== "string" || value.length > 4096 || !value.startsWith("/") || REMOTE_PATH_BAD_RE.test(value))
     throw new TypeError("Use a canonical absolute remote path without traversal");
+  if (value !== "/") {
+    let start = 1;
+    for (let i = 1; i <= value.length; i++) {
+      if (i === value.length || value.charCodeAt(i) === 47) {
+        const len = i - start;
+        if (len === 0 || (len === 1 && value.charCodeAt(start) === 46) || (len === 2 && value.charCodeAt(start) === 46 && value.charCodeAt(start + 1) === 46))
+          throw new TypeError("Use a canonical absolute remote path without traversal");
+        start = i + 1;
+      }
+    }
+  }
   return value;
 }
 export const inside = (root: string, path: string) => path === root || path.startsWith(root === "/" ? "/" : root + "/");
@@ -94,6 +107,8 @@ export async function readBounded(response: Response, maxBytes: number, signal?:
       if ((length += next.value.length) > maxBytes) throw new ResourceLimitError("Response exceeds maxBytes");
       parts.push(next.value);
     }
+    if (parts.length === 1) return parts[0];
+    if (parts.length === 0) return new Uint8Array(0);
     const bytes = new Uint8Array(length);
     for (let offset = 0, i = 0; i < parts.length; i++) { bytes.set(parts[i], offset); offset += parts[i].length; }
     return bytes;
@@ -110,7 +125,7 @@ export function validateEntry(value: unknown, folder: string): Entry {
   if (typeof entry.name !== "string" || !entry.name || entry.name.includes("/") ||
       entry.path !== (folder === "/" ? "/" : folder + "/") + entry.name) throw new TypeError("Invalid remote entry path");
   remotePath(entry.path);
-  const text = (v: unknown, max: number, empty = false) => typeof v === "string" && (empty || v.length > 0) && v.length <= max && !/[\x00-\x1f\x7f]/.test(v);
+  const text = (v: unknown, max: number, empty = false) => typeof v === "string" && (empty || v.length > 0) && v.length <= max && !ENTRY_CTRL_RE.test(v);
   if ((entry.kind !== "file" && entry.kind !== "folder") ||
       !(entry.size === null && entry.kind === "folder" || Number.isSafeInteger(entry.size) && entry.size! >= 0) ||
       !(entry.etag === null && entry.kind === "folder" || text(entry.etag, 256)) ||
@@ -141,5 +156,8 @@ export async function fileEntry(client: AgfsClient, path: string): Promise<Entry
 }
 
 export async function sha256(bytes: Uint8Array): Promise<string> {
-  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>)), b => b.toString(16).padStart(2, "0")).join("");
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>));
+  let out = "";
+  for (let i = 0; i < hash.length; i++) out += HEX_LUT[hash[i]];
+  return out;
 }

@@ -5,15 +5,19 @@ from contextlib import suppress
 from pathlib import Path
 
 PART_SIZE = 8388608
+_UPLOAD_ID_RE = re.compile(r'upl_[\w-]+', re.ASCII)
+_SHA256_HEX_RE = re.compile(r'[a-f0-9]{64}')
 
 
-def prepared_parts(file, size, first, first_digest, prefetch):
+def prepared_parts(file, size, first, first_digest, prefetch, hash_parts=None):
     """One optional read/hash worker; at most current and next part are retained."""
     def prepare(start):
         file.seek(start)
         chunk = file.read(min(PART_SIZE, size - start))
         if len(chunk) != min(PART_SIZE, size - start): raise ValueError('Local file changed during upload')
-        return chunk, hashlib.sha256(chunk).hexdigest()
+        part_num = start // PART_SIZE + 1
+        digest = hashlib.sha256(chunk).hexdigest() if (hash_parts is None or part_num in hash_parts) else None
+        return chunk, digest
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if prefetch and size > PART_SIZE else None
     pending = None
@@ -35,7 +39,7 @@ def prepared_parts(file, size, first, first_digest, prefetch):
 def resume_parts(state, size):
     count, upload_id = (size + PART_SIZE - 1) // PART_SIZE, state.get('uploadId')
     if (state.get('partSize') != PART_SIZE or not isinstance(upload_id, str)
-            or not re.fullmatch(r'upl_[\w-]+', upload_id, flags=re.ASCII)
+            or not _UPLOAD_ID_RE.fullmatch(upload_id)
             or state.get('status') not in ('pending', 'completing')
             or not isinstance(state.get('parts'), list) or len(state['parts']) > count):
         raise ValueError('Invalid upload response')
@@ -44,7 +48,7 @@ def resume_parts(state, size):
         if not isinstance(part, dict): raise ValueError('Invalid upload response')
         number, digest = part.get('partNumber'), part.get('digest')
         if (type(number) is not int or not 1 <= number <= count or number in completed
-                or not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest)):
+                or not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest)):
             raise ValueError('Invalid upload response')
         completed[number] = digest
     return completed
@@ -90,14 +94,18 @@ def atomic_download(response, destination, chunk_size, on_progress):
         content_created, total = True, 0
         with os.fdopen(descriptor, 'wb') as file:
             original, buffer = os.fstat(file.fileno()), bytearray(chunk_size)
-            while True:
-                count = response.readinto(buffer)
-                if type(count) is not int or not 0 <= count <= len(buffer): raise ValueError('Invalid download read')
-                if not count: break
-                total += count
-                if expected is not None and total > expected: raise ValueError('Download size mismatch')
-                file.write(memoryview(buffer)[:count])
-                if on_progress: on_progress(total)
+            view = memoryview(buffer)
+            try:
+                while True:
+                    count = response.readinto(buffer)
+                    if type(count) is not int or not 0 <= count <= len(buffer): raise ValueError('Invalid download read')
+                    if not count: break
+                    total += count
+                    if expected is not None and total > expected: raise ValueError('Download size mismatch')
+                    file.write(view[:count])
+                    if on_progress: on_progress(total)
+            finally:
+                view.release()
             if expected is not None and total != expected: raise ValueError('Download size mismatch')
             file.flush()
             staged = os.stat('content', dir_fd=staging, follow_symlinks=False)

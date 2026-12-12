@@ -143,7 +143,21 @@ export const searchInputSchema = z.object({
 }).refine((v) => v.minSize === undefined || v.maxSize === undefined || v.minSize <= v.maxSize, { message: "Minimum size exceeds maximum" })
   .refine((v) => v.modifiedAfter === undefined || v.modifiedBefore === undefined || v.modifiedAfter <= v.modifiedBefore, { message: "Start date exceeds end date" });
 
-const deviceKey = (secret: string) => createHash("sha256").update(`agfs-device-token:${secret}`).digest();
+const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += HEX_LUT[bytes[i]];
+  return out;
+}
+
+let cachedDeviceSecret = "";
+let cachedDeviceKey: Buffer | null = null;
+const deviceKey = (secret: string) => {
+  if (secret === cachedDeviceSecret && cachedDeviceKey) return cachedDeviceKey;
+  cachedDeviceSecret = secret;
+  cachedDeviceKey = createHash("sha256").update(`agfs-device-token:${secret}`).digest();
+  return cachedDeviceKey;
+};
 export function sealDeviceToken(token: string, secret: string): string {
   const nonce = randomBytes(12), cipher = createCipheriv("aes-256-gcm", deviceKey(secret), nonce);
   const encrypted = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
@@ -167,7 +181,23 @@ const secretPatterns: [string, RegExp][] = [
 ];
 export function scanSecrets(text: string): SecretFinding[] {
   const findings: SecretFinding[] = [];
-  for (const [i, line] of text.split("\n").entries())
-    for (const [type, re] of secretPatterns) if (re.test(line)) findings.push({ type, line: i + 1 });
-  return findings.slice(0, 100);
+  let lineNum = 1;
+  let pos = 0;
+  const len = text.length;
+  while (pos <= len && findings.length < 100) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl === -1 ? len : nl;
+    const line = text.slice(pos, end);
+    for (let j = 0; j < secretPatterns.length; j++) {
+      const [type, re] = secretPatterns[j];
+      if (re.test(line)) {
+        findings.push({ type, line: lineNum });
+        if (findings.length >= 100) break;
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+    lineNum++;
+  }
+  return findings;
 }

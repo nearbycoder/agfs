@@ -19,6 +19,21 @@ export function syncOperation(local: string | undefined, remote: string | undefi
 
 export const ignoredPath = (relative: string, patterns: string[]) => compileIgnoredPath(patterns)(relative);
 
+const UNSAFE_REMOTE_NAME_RE = /[\\/\x00-\x1f]/;
+
+function hasDefaultIgnoredSegment(relative: string): boolean {
+  let start = 0;
+  for (let i = 0; i <= relative.length; i++) {
+    if (i === relative.length || relative.charCodeAt(i) === 47) {
+      const seg = relative.slice(start, i);
+      if (seg === ".git" || seg === "node_modules" || seg === ".agfsignore" || seg.startsWith(".agfs-") || seg === ".env" || seg.startsWith(".env."))
+        return true;
+      start = i + 1;
+    }
+  }
+  return false;
+}
+
 /** Compile once per cycle; changes to the ignore file take effect next cycle. */
 export function compileIgnoredPath(patterns: string[]) {
   const expressions = patterns.map((p) => {
@@ -26,7 +41,7 @@ export function compileIgnoredPath(patterns: string[]) {
     return new RegExp(`^(?:${p.includes("/") ? "" : "(?:.*/)?"}${escaped.replace(/\/$/, "")})(?:/.*)?$`);
   });
   return (relative: string) =>
-    relative.split("/").some((p) => p === ".git" || p === "node_modules" || p === ".agfsignore" || p.startsWith(".agfs-") || p === ".env" || p.startsWith(".env.")) ||
+    hasDefaultIgnoredSegment(relative) ||
     expressions.some((e) => e.test(relative));
 }
 
@@ -41,7 +56,7 @@ export async function localVersion(file: string, signal?: AbortSignal) {
     const opened = await handle.stat();
     if (!opened.isFile() || opened.ino !== before.ino || opened.dev !== before.dev) throw new Error("Local file changed during sync: " + file);
     const hash = createHash("sha256");
-    for await (const bytes of handle.createReadStream({ autoClose: false, signal })) hash.update(bytes);
+    for await (const bytes of handle.createReadStream({ autoClose: false, highWaterMark: 262144, signal })) hash.update(bytes);
     const after = await handle.stat();
     if (opened.size !== after.size || opened.mtimeMs !== after.mtimeMs || opened.ctimeMs !== after.ctimeMs)
       throw new Error("Local file changed during sync: " + file);
@@ -84,7 +99,7 @@ export async function scanRemoteFiles(
     i += batch.length;
     await mapConcurrent(batch, concurrency, async ({ folder, relative }) => {
       for (const entry of (await client.list(folder)).entries) {
-        if (!entry.name || entry.name === "." || entry.name === ".." || /[\\/\x00-\x1f]/.test(entry.name) ||
+        if (!entry.name || entry.name === "." || entry.name === ".." || UNSAFE_REMOTE_NAME_RE.test(entry.name) ||
             (process.platform === "win32" && entry.name.includes(":"))) throw new Error("Unsafe remote filename");
         const name = relative ? `${relative}/${entry.name}` : entry.name;
         const expected = (folder === "/" ? "/" : `${folder}/`) + entry.name;

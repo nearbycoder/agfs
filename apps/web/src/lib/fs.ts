@@ -98,16 +98,23 @@ export async function createUploadIntent(
   return createUploadIntentUrl({ uploadId, uploadToken, objectKey, contentType: input.contentType, expiresAt });
 }
 
-export async function commitUpload(user: { id: string; email: string }, uploadId: string, etag: string) {
+export async function commitUpload(
+  user: { id: string; email: string },
+  uploadId: string,
+  etag: string,
+  preloadedUpload?: typeof uploads.$inferSelect,
+) {
   const ownerId = user.id;
-  const [upload] = await db.select().from(uploads).where(and(eq(uploads.id, uploadId), eq(uploads.ownerId, ownerId)));
+  const upload = preloadedUpload ?? (await db.select().from(uploads).where(and(eq(uploads.id, uploadId), eq(uploads.ownerId, ownerId))))[0];
   if (!upload) throw errorResponse(400, "Upload not found");
-  if (!["pending", "completing"].includes(upload.status)) throw errorResponse(409, "Upload is no longer pending");
+  if (upload.status !== "pending" && upload.status !== "completing") throw errorResponse(409, "Upload is no longer pending");
   if (upload.expiresAt.getTime() <= Date.now()) throw errorResponse(400, "Upload expired");
 
-  const object = await requireResourceBindings("FILES_BUCKET").FILES_BUCKET.head(upload.objectKey);
+  const [object, existing] = await Promise.all([
+    requireResourceBindings("FILES_BUCKET").FILES_BUCKET.head(upload.objectKey),
+    getEntryByPath(ownerId, upload.path),
+  ]);
   if (!object) throw errorResponse(400, "Uploaded object not found in R2");
-  const existing = await getEntryByPath(ownerId, upload.path);
   if (existing && existing.kind !== "file") throw errorResponse(409, "Cannot overwrite a folder");
   await ensureFolderChain(ownerId, getParentPath(upload.path) ?? "/");
   const objectSize = object.size;
@@ -120,15 +127,17 @@ export async function commitUpload(user: { id: string; email: string }, uploadId
     throw errorResponse(403, decision.message);
   }
 
+  const keyParts = upload.objectKey.split("/");
+  const timestamp = now();
   const row = {
-    id: existing?.id ?? upload.objectKey.split("/")[3] ?? createAgfsId("ent"),
+    id: existing?.id ?? keyParts[3] ?? createAgfsId("ent"),
     tokenId: upload.tokenId ?? null, ownerId, parentPath: getParentPath(upload.path), path: upload.path, name: getBaseName(upload.path),
     kind: "file" as const, size: objectSize, contentType: upload.contentType, etag: object.etag ?? etag,
-    r2Key: upload.objectKey, versionId: upload.objectKey.split("/").at(-1) ?? null, createdAt: existing?.createdAt ?? now(), updatedAt: now(),
+    r2Key: upload.objectKey, versionId: keyParts.at(-1) ?? null, createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp,
   };
   const [result] = await atomicBatch([
     commitUploadStatement(row, uploadId, decision.storageLimitBytes, requestContext.getStore()?.auth?.actor?.id ?? ownerId),
-    db.update(uploads).set({ status: "committed", committedAt: now() }).where(and(eq(uploads.id, upload.id), sql`${uploads.status} in ('pending','completing')`, sql`exists (select 1 from entries where owner_id = ${ownerId} and r2_key = ${upload.objectKey})`)),
+    db.update(uploads).set({ status: "committed", committedAt: timestamp }).where(and(eq(uploads.id, upload.id), sql`${uploads.status} in ('pending','completing')`, sql`exists (select 1 from entries where owner_id = ${ownerId} and r2_key = ${upload.objectKey})`)),
     sql`INSERT INTO object_usage(object_key,owner_id,token_id,size) SELECT object_key,owner_id,token_id,size FROM uploads WHERE id=${upload.id} AND status='committed' ON CONFLICT(object_key) DO NOTHING`,
   ]);
   if (!result.results.length) throw errorResponse(409, "Upload could not be committed: quota or destination changed");
@@ -141,11 +150,14 @@ export async function moveEntry(ownerId: string, from: string, to: string) {
   if (sourcePath === "/" || destinationPath === "/") throw errorResponse(400, "Root cannot be moved");
   if (destinationPath === sourcePath || destinationPath.startsWith(`${sourcePath}/`))
     throw errorResponse(400, "Destination cannot be inside the source path");
-  const source = await getEntryByPath(ownerId, sourcePath);
+  const [source, existingDest] = await Promise.all([
+    getEntryByPath(ownerId, sourcePath),
+    getEntryByPath(ownerId, destinationPath),
+  ]);
   if (!source) throw errorResponse(400, "Source entry not found");
-  if (await getEntryByPath(ownerId, destinationPath)) throw errorResponse(400, "Destination already exists");
+  if (existingDest) throw errorResponse(400, "Destination already exists");
   await ensureFolderChain(ownerId, getParentPath(destinationPath) ?? "/");
-  const conflicts = await db.select({ path: entries.path }).from(entries).where(and(eq(entries.ownerId, ownerId), or(eq(entries.path, destinationPath), descendantPathCondition(destinationPath))));
+  const conflicts = await db.select({ path: entries.path }).from(entries).where(and(eq(entries.ownerId, ownerId), or(eq(entries.path, destinationPath), descendantPathCondition(destinationPath)))).limit(1);
   if (conflicts.length > 0) throw errorResponse(400, "Destination subtree already exists");
   const result = await db.run(moveStatement(ownerId, source, destinationPath));
   if (!result.results.length) throw errorResponse(409, "Source or destination changed; retry the move");
@@ -159,6 +171,13 @@ export async function deleteEntry(ownerId: string, path: string, recursive = fal
     if (children.length) throw errorResponse(400, "Folder is not empty");
   }
   await trashEntry(ownerId, normalized, recursive, ifMatch);
+}
+
+export async function getShareById(ownerId: string, shareId: string): Promise<{ id: string; path: string } | null> {
+  const [row] = await db.select({ id: shareLinks.id, path: entries.path })
+    .from(shareLinks).innerJoin(entries, eq(entries.id, shareLinks.entryId))
+    .where(and(eq(shareLinks.ownerId, ownerId), eq(shareLinks.id, shareId))).limit(1);
+  return row ?? null;
 }
 
 export async function listShares(ownerId: string): Promise<ShareLinkRecord[]> {

@@ -1,40 +1,56 @@
 import { utf8Bytes } from "./json-tools";
 
 const FORMULA = /^[\s]*[=+@-]/;
+const NUMERIC_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 
 export function parseCsv(text: string, delimiter = ","): string[][] {
   if (delimiter !== "," && delimiter !== ";" && delimiter !== "\t")
     throw new Error("Unsupported delimiter");
   if (text.length > 262144) throw new Error("CSV exceeds 256 KiB");
-  text = text.replace(/^\uFEFF/, "");
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   if (!text) return [];
+  const delimCode = delimiter.charCodeAt(0), len = text.length;
   const rows: string[][] = [];
-  let row: string[] = [], field = "", quoted = false, closed = false;
-  const cell = () => {
+  let row: string[] = [], field = "", spanStart = -1, quoted = false, closed = false;
+  const flushSpan = (end: number) => {
+    if (spanStart >= 0) {
+      field = field ? field + text.slice(spanStart, end) : text.slice(spanStart, end);
+      spanStart = -1;
+    }
+  };
+  const cell = (end: number) => {
+    flushSpan(end);
     row.push(field); field = ""; closed = false;
     if (row.length > 200) throw new Error("CSV exceeds 200 columns");
   };
-  const record = () => {
-    cell(); rows.push(row); row = [];
+  const record = (end: number) => {
+    cell(end); rows.push(row); row = [];
     if (rows.length > 5000) throw new Error("CSV exceeds 5,000 rows");
   };
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
     if (quoted) {
-      if (c === '"') {
-        if (text[i + 1] === '"') { field += '"'; i++; }
+      if (code === 34) {
+        flushSpan(i);
+        if (text.charCodeAt(i + 1) === 34) { field += '"'; i++; }
         else { quoted = false; closed = true; }
-      } else field += c;
+      } else if (spanStart < 0) spanStart = i;
       continue;
     }
-    if (c === delimiter) { cell(); continue; }
-    if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; record(); continue; }
+    if (code === delimCode) { cell(i); continue; }
+    if (code === 10 || code === 13) {
+      record(i);
+      if (code === 13 && text.charCodeAt(i + 1) === 10) i++;
+      continue;
+    }
     if (closed) throw new Error("Unexpected character after a closing quote");
-    if (c === '"') { if (field) throw new Error("Quote inside an unquoted field"); quoted = true; }
-    else field += c;
+    if (code === 34) {
+      if (field || spanStart >= 0) throw new Error("Quote inside an unquoted field");
+      quoted = true;
+    } else if (spanStart < 0) spanStart = i;
   }
   if (quoted) throw new Error("Unclosed quoted field");
-  if (field || closed || row.length || (!text.endsWith("\n") && !text.endsWith("\r"))) record();
+  if (field || spanStart >= 0 || closed || row.length || (text.charCodeAt(len - 1) !== 10 && text.charCodeAt(len - 1) !== 13)) record(len);
   return rows;
 }
 
@@ -44,7 +60,7 @@ export function prepareCsvSearch(rows: string[][], firstRow: number) {
 
 export function filterCsvRows(rows: ReturnType<typeof prepareCsvSearch>, query: string, column: number) {
   const needle = query.toLowerCase();
-  if (!needle && column >= 0) return rows;
+  if (!needle) return rows;
   return rows.filter((row) => column < 0 ? row.search.some((c) => c.includes(needle)) : (row.search[column] ?? "").includes(needle));
 }
 
@@ -87,10 +103,11 @@ export function profileColumn(rows: string[][], column: number, width: number) {
     if (row.length !== width) irregular++;
     if (column >= row.length) { missing++; continue; }
     const value = row[column];
-    if (!value.trim()) { blank++; continue; }
+    const trimmed = value.trim();
+    if (!trimmed) { blank++; continue; }
     values.set(value, (values.get(value) ?? 0) + 1);
-    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
-      const n = Number(value);
+    if (NUMERIC_RE.test(trimmed)) {
+      const n = Number(trimmed);
       if (Number.isFinite(n)) { numeric++; min = Math.min(min, n); max = Math.max(max, n); sum += n; }
     }
   }
@@ -114,12 +131,20 @@ export function csvToJson(rows: string[][]) {
   if (new Set(headers).size !== headers.length) throw new Error("Headers must be unique after trimming.");
   if (rows.length > 5000) throw new Error("Conversion supports up to 5,000 CSV rows.");
   let bytes = 4;
-  const records = rows.slice(1).map((row, i) => {
-    if (row.length !== headers.length) throw new Error(`CSV row ${i + 2} has ${row.length} cells; expected ${headers.length}.`);
-    const text = JSON.stringify(Object.fromEntries(headers.map((h, j) => [h, row[j]])));
+  const headerKeys = headers.map((h) => JSON.stringify(h));
+  const records: string[] = new Array(rows.length - 1);
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.length !== headers.length) throw new Error(`CSV row ${i + 1} has ${row.length} cells; expected ${headers.length}.`);
+    let text = "{";
+    for (let j = 0; j < headers.length; j++) {
+      if (j) text += ",";
+      text += headerKeys[j] + ":" + JSON.stringify(row[j]);
+    }
+    text += "}";
     bytes += utf8Bytes(text) + 4;
     if (bytes > 1048576) throw new Error("JSON output exceeds 1 MiB.");
-    return text;
-  });
-  return { text: "[\n" + records.map((r) => "  " + r).join(",\n") + "\n]", rows: records.length, columns: headers.length };
+    records[i - 1] = "  " + text;
+  }
+  return { text: "[\n" + records.join(",\n") + "\n]", rows: records.length, columns: headers.length };
 }

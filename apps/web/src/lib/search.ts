@@ -7,6 +7,9 @@ import { errorResponse } from "./http";
 import { first, rows } from "./platform-db";
 import { authorize, decodeCursor, encodeCursor, pathRange } from "./sql-helpers";
 
+const textEncoder = new TextEncoder();
+const INDEXABLE_CONTENT_TYPE_RE = /^(text\/|application\/(json|xml|javascript|x-yaml))/;
+
 export const searchTerms = (input: string) =>
   (input.match(/[\p{L}\p{N}_-]+/gu) ?? []).slice(0, 8).map((t) => '"' + t.replaceAll('"', '""') + '"*').join(" AND ");
 
@@ -21,7 +24,7 @@ export async function indexFiles(limit = 20, entryId?: string, generation?: numb
   for (let offset = 0; offset < jobs.length; offset += 3) {
     const wave = await Promise.all(jobs.slice(offset, offset + 3).map(async (e) => {
       try {
-        const readable = e.index_mode === "content" && e.kind === "file" && e.size <= e.max_text_bytes && /^(text\/|application\/(json|xml|javascript|x-yaml))/.test(e.content_type ?? "");
+        const readable = e.index_mode === "content" && e.kind === "file" && e.size <= e.max_text_bytes && INDEXABLE_CONTENT_TYPE_RE.test(e.content_type ?? "");
         e.reusable = e.reusable && readable ? 1 : 0;
         let content = "", verified = e.reusable;
         if (!e.reusable && readable) {
@@ -29,7 +32,7 @@ export async function indexFiles(limit = 20, entryId?: string, generation?: numb
           if (obj && obj.size <= e.max_text_bytes) {
             content = await obj.text();
             if (content.length > Math.floor(e.max_text_bytes / 3)) {
-              const { read } = new TextEncoder().encodeInto(content, new Uint8Array(e.max_text_bytes));
+              const { read } = textEncoder.encodeInto(content, new Uint8Array(e.max_text_bytes));
               content = content.slice(0, read);
             }
             verified = 1;
@@ -65,6 +68,9 @@ export async function searchFiles(auth: RequestAuth, input: { q: string; path?: 
   const terms = searchTerms(input.q);
   const scope = JSON.stringify([auth.user.id, path, input.q, input.type, input.tag, input.kind, input.minSize, input.maxSize, input.modifiedAfter, input.modifiedBefore]);
   const cursor = decodeCursor<{ path: string; scope: string }>(input.cursor, (v) => typeof v?.path === "string" && v.scope === scope);
+  const queryFilter = input.q
+    ? sql`AND (instr(lower(e.name),lower(${input.q}))>0 OR e.id IN (SELECT entry_id FROM file_search WHERE file_search MATCH ${terms || '"__no_terms__"'}))`
+    : sql``;
   const matches = await rows(sql`SELECT e.id,e.path,e.name,e.kind,e.size,e.content_type AS contentType,e.etag,e.updated_at AS updatedAt,d.tags,substr(d.content,1,240) AS excerpt,d.indexed_at AS indexedAt
     FROM entries e LEFT JOIN search_documents d ON d.entry_id=e.id AND d.object_key IS e.r2_key
     WHERE e.owner_id=${auth.user.id} AND ${pathRange(sql`e.path`, path, true)}
@@ -72,7 +78,7 @@ export async function searchFiles(auth: RequestAuth, input: { q: string; path?: 
       AND (${input.maxSize ?? null} IS NULL OR coalesce(e.size,0)<=${input.maxSize ?? null}) AND (${input.modifiedAfter ?? null} IS NULL OR e.updated_at>=${input.modifiedAfter ?? null})
       AND (${input.modifiedBefore ?? null} IS NULL OR e.updated_at<=${input.modifiedBefore ?? null}) AND (${input.type ?? null} IS NULL OR e.content_type=${input.type ?? null})
       AND (${input.tag ?? null} IS NULL OR EXISTS(SELECT 1 FROM json_each(coalesce(d.tags,'[]')) WHERE value=${input.tag ?? null}))
-      AND (${input.q}='' OR instr(lower(e.name),lower(${input.q}))>0 OR e.id IN (SELECT entry_id FROM file_search WHERE file_search MATCH ${terms || '"__no_terms__"'}))
+      ${queryFilter}
       AND e.path>${cursor?.path ?? ""} ORDER BY e.path LIMIT 51 OFFSET ${cursor ? 0 : (input.offset ?? 0)}`);
   return {
     results: matches.slice(0, 50).map((r) => ({ ...r, tags: JSON.parse(r.tags ?? "[]") })),
@@ -84,7 +90,7 @@ export async function searchFiles(auth: RequestAuth, input: { q: string; path?: 
 export async function tagFile(auth: RequestAuth, path: string, tags: string[]) {
   path = normalizeAgfsPath(path);
   authorize(auth, "write", path);
-  const e = await first(sql`SELECT * FROM entries WHERE owner_id=${auth.user.id} AND path=${path}`);
+  const e = await first(sql`SELECT id,r2_key FROM entries WHERE owner_id=${auth.user.id} AND path=${path}`);
   if (!e) throw errorResponse(404, "File not found");
   await atomicBatch([
     sql`INSERT INTO search_documents(entry_id,object_key,tags,indexed_at) VALUES (${e.id},${e.r2_key},${JSON.stringify([...new Set(tags)])},0) ON CONFLICT(entry_id) DO UPDATE SET tags=excluded.tags`,

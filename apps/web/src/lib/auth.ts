@@ -103,10 +103,13 @@ export const auth = new Proxy({} as ReturnType<typeof createAuth>, {
   },
 });
 
+const CIMD_FORWARD_HEADERS = ["accept", "if-none-match", "if-modified-since"] as const;
+
 export async function fetchClientMetadataResource(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const service = getBindings().CIMD_EGRESS;
   if (!service) throw new Error("CIMD egress is not configured");
-  const request = new Request(input, { ...init, redirect: "manual" }), headers = new Headers();
-  for (const key of ["accept", "if-none-match", "if-modified-since"]) { const v = request.headers.get(key); if (v) headers.set(key, v); }
+  const request = input instanceof Request && !init ? input : new Request(input, { ...init, redirect: "manual" });
+  const headers = new Headers();
+  for (const key of CIMD_FORWARD_HEADERS) { const v = request.headers.get(key); if (v) headers.set(key, v); }
   return service.fetch("http://metadata/fetch?" + new URLSearchParams({ url: request.url }), { method: request.method, headers, redirect: "manual", signal: request.signal });
 }
