@@ -33,6 +33,11 @@ export class AgfsError extends Error {
 }
 
 const PART_SIZE = 8 * 1024 * 1024;
+const RETRYABLE_METHODS = new Set(["GET", "HEAD", "PUT"]);
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const ABORT_ERROR_NAMES = new Set(["AbortError", "TimeoutError"]);
+const UPLOAD_ID_RE = /^upl_[\w-]+$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const delay = (ms: number, signal?: AbortSignal | null) => new Promise<void>((resolve, reject) => {
   signal?.throwIfAborted();
   const cancel = () => { clearTimeout(timer); reject(signal?.reason ?? new Error("Cancelled")); };
@@ -120,7 +125,7 @@ export class AgfsClient {
     init = { ...init, signal: init.signal ?? this.options.signal };
     init.signal?.throwIfAborted();
     const method = (init.method ?? "GET").toUpperCase();
-    const retries = !(init.body instanceof ReadableStream) && (["GET", "HEAD", "PUT"].includes(method) || new Headers(init.headers).has("idempotency-key"))
+    const retries = !(init.body instanceof ReadableStream) && (RETRYABLE_METHODS.has(method) || new Headers(init.headers).has("idempotency-key"))
       ? Math.min(5, Math.max(0, this.options.retries ?? 2)) : 0;
     for (let attempt = 0; ; attempt++) {
       const headers = new Headers(init.headers);
@@ -129,11 +134,11 @@ export class AgfsClient {
       let response: Response;
       try { response = await this.transport(this.baseUrl + path, { ...init, method, headers, redirect: "error" }); }
       catch (error) {
-        if (error instanceof ResourceLimitError || (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)) || attempt >= retries || init.signal?.aborted) throw error;
+        if (error instanceof ResourceLimitError || (error instanceof Error && ABORT_ERROR_NAMES.has(error.name)) || attempt >= retries || init.signal?.aborted) throw error;
         await delay(250 * 2 ** attempt, init.signal); continue;
       }
       if (response.ok) return response;
-      if (attempt < retries && [429, 502, 503, 504].includes(response.status)) {
+      if (attempt < retries && RETRYABLE_STATUSES.has(response.status)) {
         const retry = Number(response.headers.get("retry-after"));
         await response.body?.cancel();
         await delay(Math.min(60000, Math.max(250 * 2 ** attempt, Number.isFinite(retry) ? retry * 1000 : 0)), init.signal); continue;
@@ -271,7 +276,7 @@ export class AgfsClient {
     if (size === 0) {
       const intent = await this.json<{ url: string; headers: Record<string, string>; uploadId: string }>("/fs/upload-intents", "POST", { path, size, contentType, ifMatch: options.ifMatch });
       const uploadPath = `/api/v1/fs/uploads/${encodeURIComponent(intent.uploadId)}/blob`, advertised = new URL(intent.url);
-      if (!/^upl_[\w-]+$/.test(intent.uploadId) || advertised.username || advertised.password || advertised.pathname !== uploadPath || advertised.search || advertised.hash)
+      if (!UPLOAD_ID_RE.test(intent.uploadId) || advertised.username || advertised.password || advertised.pathname !== uploadPath || advertised.search || advertised.hash)
         throw new Error("Unexpected upload capability");
       const response = await this.transport(new URL(uploadPath, this.baseUrl).href, {
         method: "PUT", headers: intent.headers, body: new Uint8Array(), redirect: "error", signal: this.options.signal,
@@ -288,12 +293,12 @@ export class AgfsClient {
       "/fs/resumable", "POST", { path, size, contentType, fingerprint: `${size}:${firstDigest}`, ifMatch: options.ifMatch },
     );
     const partCount = Math.ceil(size / PART_SIZE);
-    if (state.partSize !== PART_SIZE || !/^upl_[\w-]+$/.test(state.uploadId) || !["pending", "completing"].includes(state.status) || !Array.isArray(state.parts) || state.parts.length > partCount)
+    if (state.partSize !== PART_SIZE || !UPLOAD_ID_RE.test(state.uploadId) || (state.status !== "pending" && state.status !== "completing") || !Array.isArray(state.parts) || state.parts.length > partCount)
       throw new Error("Invalid upload response");
     const completed = new Map<number, string>();
     for (const part of state.parts) {
       if (!part || !Number.isInteger(part.partNumber) || part.partNumber < 1 || part.partNumber > partCount ||
-          typeof part.digest !== "string" || !/^[a-f0-9]{64}$/.test(part.digest) || completed.has(part.partNumber))
+          typeof part.digest !== "string" || !SHA256_HEX_RE.test(part.digest) || completed.has(part.partNumber))
         throw new Error("Invalid upload response");
       completed.set(part.partNumber, part.digest);
     }
@@ -306,7 +311,8 @@ export class AgfsClient {
       if (part === 1) first = undefined;
       if (!(bytes instanceof Uint8Array) || bytes.length !== end - start) throw new Error("Local file changed during upload");
       this.options.signal?.throwIfAborted();
-      if (completed.get(part) !== (part === 1 ? firstDigest : await sha256(bytes))) {
+      const existingDigest = completed.get(part);
+      if (existingDigest === undefined || existingDigest !== (part === 1 ? firstDigest : await sha256(bytes))) {
         if (completing) throw new AgfsError(409, "Completing upload content differs from source; inspect the upload before retrying");
         const res = await this.request(`/api/v1/fs/resumable/${state.uploadId}/parts/${part}`, { method: "PUT", body: bytes as Uint8Array<ArrayBuffer> });
         await res.body?.cancel();

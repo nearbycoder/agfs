@@ -1,24 +1,47 @@
 import { utf8Bytes } from "./json-tools";
 
+const README_PRIORITY = new Map([["readme.md", 0], ["readme.markdown", 1], ["readme.txt", 2], ["readme", 3]]);
+const CODE_FENCE_RE = /^\s*```/;
+const HEADING_RE = /^(#{1,6})\s+(.+)$/;
+const LIST_ITEM_RE = /^\s*[-*+]\s+(.+)$/;
+const TRAILING_WS_RE = /[\t ]+(?=\r?$)/gm;
+const CLEANUP_LINE_RE = /[^\r\n]*(?:\r\n|\n|\r|$)/g;
+const TRAILING_NL_RE = /[\r\n]+$/;
+const FIRST_NL_RE = /\r\n|\n|\r/;
+const ANY_NL_RE = /\r\n|\r|\n/g;
+const HAS_WS_RE = /\s/;
+const ALL_WS_RE = /\s+/g;
+const UNPAIRED_SURROGATE_RE = /[\uD800-\uDFFF]/u;
+
 export type ReadmeBlock = { kind: "heading" | "paragraph" | "list" | "code"; text: string; level?: number };
-export function chooseReadme(entries: { name: string; path: string; kind: string }[]) {
-  for (const name of ["readme.md", "readme.markdown", "readme.txt", "readme"]) {
-    const entry = entries.find((e) => e.kind === "file" && e.name.toLowerCase() === name);
-    if (entry) return entry;
+export function chooseReadme<T extends { name: string; path: string; kind: string }>(entries: T[]): T | null {
+  let best: T | null = null;
+  let bestRank = 4;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.kind !== "file") continue;
+    const rank = README_PRIORITY.get(e.name.toLowerCase());
+    if (rank !== undefined && rank < bestRank) {
+      best = e;
+      bestRank = rank;
+      if (rank === 0) break;
+    }
   }
-  return null;
+  return best;
 }
 export function readmeBlocks(text: string): ReadmeBlock[] {
   const lines = text.split("\n");
   if (lines.length > 5000) throw new Error("README preview supports up to 5,000 lines. Download the file to read more.");
   const blocks: ReadmeBlock[] = [];
   let code: string[] | null = null;
-  for (const line of lines) {
-    if (/^\s*```/.test(line)) { if (code) { blocks.push({ kind: "code", text: code.join("\n") }); code = null; } else code = []; continue; }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (CODE_FENCE_RE.test(line)) { if (code) { blocks.push({ kind: "code", text: code.join("\n") }); code = null; } else code = []; continue; }
     if (code) { code.push(line); continue; }
-    const h = /^(#{1,6})\s+(.+)$/.exec(line), l = /^\s*[-*+]\s+(.+)$/.exec(line);
-    if (h) blocks.push({ kind: "heading", level: h[1].length, text: h[2] });
-    else if (l) blocks.push({ kind: "list", text: l[1] });
+    const h = HEADING_RE.exec(line);
+    if (h) { blocks.push({ kind: "heading", level: h[1].length, text: h[2] }); continue; }
+    const l = LIST_ITEM_RE.exec(line);
+    if (l) blocks.push({ kind: "list", text: l[1] });
     else if (line.trim()) blocks.push({ kind: "paragraph", text: line });
   }
   if (code) blocks.push({ kind: "code", text: code.join("\n") });
@@ -174,22 +197,22 @@ export function lineDiffPage(model: ReturnType<typeof prepareLineDiff>, requeste
 export function cleanText(text: string, options: CleanupOptions) {
   if (utf8Bytes(text) > 262144) throw new Error("Text exceeds 256 KiB.");
   let output = text;
-  if (options.trimTrailing) output = output.replace(/[\t ]+(?=\r?$)/gm, "");
-  if (options.tabs !== "keep") output = output.replace(/\t/g, " ".repeat(Number(options.tabs)));
+  if (options.trimTrailing) output = output.replace(TRAILING_WS_RE, "");
+  if (options.tabs !== "keep") output = output.replaceAll("\t", options.tabs === "2" ? "  " : "    ");
   if (options.blankLines !== "keep") {
-    const lines = output.match(/[^\r\n]*(?:\r\n|\n|\r|$)/g)?.filter(Boolean) ?? [];
+    const lines = output.match(CLEANUP_LINE_RE)?.filter(Boolean) ?? [];
     let blank = false;
     output = lines.filter((line) => {
-      const empty = !line.replace(/[\r\n]+$/, "").trim();
+      const empty = !line.replace(TRAILING_NL_RE, "").trim();
       const keep = !empty || (options.blankLines === "collapse" && !blank);
       blank = empty;
       return keep;
     }).join("");
   }
-  const ending = options.lineEndings === "crlf" ? "\r\n" : options.lineEndings === "lf" ? "\n" : (text.match(/\r\n|\n|\r/)?.[0] ?? "\n");
-  if (options.lineEndings !== "preserve") output = output.replace(/\r\n|\r|\n/g, ending);
+  const ending = options.lineEndings === "crlf" ? "\r\n" : options.lineEndings === "lf" ? "\n" : (FIRST_NL_RE.exec(text)?.[0] ?? "\n");
+  if (options.lineEndings !== "preserve") output = output.replace(ANY_NL_RE, ending);
   if (options.finalNewline !== "preserve") {
-    output = output.replace(/[\r\n]+$/, "");
+    output = output.replace(TRAILING_NL_RE, "");
     if (options.finalNewline === "ensure") output += ending;
   }
   if (utf8Bytes(output) > 262144) throw new Error("Cleanup would exceed the editor’s 256 KiB limit.");
@@ -226,10 +249,10 @@ export function convertEncoding(input: string, from: Encoding, to: Encoding) {
   if (input.length > 262144 || utf8Bytes(input) > 262144) throw new Error("Input is limited to 256 KiB.");
   let bytes: Uint8Array;
   if (from === "utf8") {
-    if (/[\uD800-\uDFFF]/u.test(input)) throw new Error("Input contains an unpaired Unicode surrogate.");
+    if (UNPAIRED_SURROGATE_RE.test(input)) throw new Error("Input contains an unpaired Unicode surrogate.");
     bytes = encoder.encode(input);
   } else if (from === "hex") {
-    const source = /[\s]/.test(input) ? input.replace(/\s+/g, "") : input;
+    const source = HAS_WS_RE.test(input) ? input.replace(ALL_WS_RE, "") : input;
     if ((source.length & 1) !== 0) throw new Error("Hex must contain complete pairs of hexadecimal digits.");
     const n = source.length >>> 1;
     bytes = new Uint8Array(n);
@@ -240,7 +263,7 @@ export function convertEncoding(input: string, from: Encoding, to: Encoding) {
       bytes[i] = (hi << 4) | lo;
     }
   } else {
-    const source = /[\s]/.test(input) ? input.replace(/\s+/g, "") : input;
+    const source = HAS_WS_RE.test(input) ? input.replace(ALL_WS_RE, "") : input;
     const len = source.length;
     if ((len & 3) !== 0) throw new Error("Use standard padded Base64, with valid characters and padding.");
     if (!len) bytes = new Uint8Array(0);
@@ -293,9 +316,21 @@ export function markdownDocument(text: string) {
   if (utf8Bytes(text) > 262144) throw new Error("Markdown is limited to 256 KiB.");
   const blocks = readmeBlocks(text);
   if (blocks.length > 1500) throw new Error("Preview is limited to 1,500 blocks.");
-  const headings = blocks.flatMap((block, index) => block.kind === "heading" ? [{ index, level: block.level ?? 1, text: block.text }] : []);
-  const words = blocks.filter((b) => b.kind !== "code").map((b) => b.text).join(" ").trim().split(/\s+/).filter(Boolean).length;
-  return { blocks, headings, words, minutes: Math.max(1, Math.ceil(words / 200)), codeBlocks: blocks.filter((b) => b.kind === "code").length };
+  const headings: { index: number; level: number; text: string }[] = [];
+  let words = 0, codeBlocks = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.kind === "code") { codeBlocks++; continue; }
+    if (block.kind === "heading") headings.push({ index: i, level: block.level ?? 1, text: block.text });
+    const t = block.text;
+    let inWord = false;
+    for (let j = 0; j < t.length; j++) {
+      const ws = HAS_WS_RE.test(t[j]);
+      if (!ws && !inWord) { words++; inWord = true; }
+      else if (ws) inWord = false;
+    }
+  }
+  return { blocks, headings, words, minutes: Math.max(1, Math.ceil(words / 200)), codeBlocks };
 }
 
 export function createEditorIndex(text: string): EditorIndex {

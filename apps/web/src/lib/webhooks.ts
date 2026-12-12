@@ -3,22 +3,37 @@ import { createAgfsId, normalizeAgfsPath } from "@agfs/db";
 import type { RequestAuth } from "./authz";
 import { errorResponse } from "./http";
 import { first, rows } from "./platform-db";
-import { authorize, forEachConcurrent } from "./sql-helpers";
+import { authorize, bytesToHex, forEachConcurrent } from "./sql-helpers";
+
+const HOSTNAME_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
+const IPV4_RE = /^\d+(\.\d+)*$/;
+const PRIVATE_DOMAIN_RE = /(?:^|\.)(localhost|local|internal|invalid|test|example)$/i;
 
 export function webhookUrl(input: string) {
   const url = new URL(input);
   if (url.protocol !== "https:" || url.username || url.password || url.hash || (url.port && url.port !== "443")
-    || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(url.hostname) || /^\d+(\.\d+)*$/.test(url.hostname)
-    || /(?:^|\.)(localhost|local|internal|invalid|test|example)$/i.test(url.hostname))
+    || !HOSTNAME_RE.test(url.hostname) || IPV4_RE.test(url.hostname)
+    || PRIVATE_DOMAIN_RE.test(url.hostname))
     throw errorResponse(400, "Use a public HTTPS webhook URL on port 443");
   return url.toString();
 }
 
 const enc = new TextEncoder();
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+function getHmacKey(secret: string): Promise<CryptoKey> {
+  let cached = hmacKeyCache.get(secret);
+  if (!cached) {
+    if (hmacKeyCache.size >= 64) hmacKeyCache.clear();
+    cached = crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    hmacKeyCache.set(secret, cached);
+  }
+  return cached;
+}
+
 export async function webhookSignature(secret: string, timestamp: string, payload: string) {
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const key = await getHmacKey(secret);
   const digest = await crypto.subtle.sign("HMAC", key, enc.encode(timestamp + "." + payload));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(new Uint8Array(digest));
 }
 
 export async function createWebhook(auth: RequestAuth, input: { url: string; path: string; events: string[] }) {

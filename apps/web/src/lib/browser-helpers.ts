@@ -47,12 +47,20 @@ export function folderTarget(input: string) {
   return "/" + parts.join("/");
 }
 
+const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const CSV_FORMULA_RE = /^[\s]*[=+@-]/;
+const CSV_CTRL_RE = /^[\t\r\n]/;
+
 export async function sha256(bytes: ArrayBuffer) {
-  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((n) => n.toString(16).padStart(2, "0")).join("");
+  const buf = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  let out = "";
+  for (let i = 0; i < buf.length; i++) out += HEX_LUT[buf[i]];
+  return out;
 }
 export function compareDigest(actual: string, expected: string) {
   const normalized = expected.trim().toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(normalized)) throw new Error("Expected SHA-256 must contain exactly 64 hexadecimal characters.");
+  if (!SHA256_RE.test(normalized)) throw new Error("Expected SHA-256 must contain exactly 64 hexadecimal characters.");
   return actual.toLowerCase() === normalized;
 }
 
@@ -85,11 +93,13 @@ export function shareStatus(share: Pick<ReviewShare, "expiresAt" | "revokedAt">,
   return !Number.isFinite(expiry) || expiry <= now ? "expired" : "active";
 }
 export function filterShares(shares: ReviewShare[], filters: { status: string; path: string; soon: boolean }, now = Date.now()) {
-  const needle = filters.path.toLowerCase();
+  const needle = filters.path.toLowerCase(), soonCutoff = now + 86400000;
   return shares.filter((s) => {
-    const status = shareStatus(s, now);
-    return (!filters.status || status === filters.status) && s.path.toLowerCase().includes(needle)
-      && (!filters.soon || (status === "active" && new Date(s.expiresAt).getTime() <= now + 86400000));
+    const expiry = s.revokedAt ? NaN : Date.parse(s.expiresAt);
+    const status = s.revokedAt ? "revoked" : (!Number.isFinite(expiry) || expiry <= now ? "expired" : "active");
+    return (!filters.status || status === filters.status)
+      && (!needle || s.path.toLowerCase().includes(needle))
+      && (!filters.soon || (status === "active" && expiry <= soonCutoff));
   });
 }
 
@@ -200,8 +210,8 @@ export function releaseHandoff(title: string, notes: string, artifacts: HandoffA
 }
 
 export function csvCell(value: string) {
-  const safe = /^[\s]*[=+@-]/.test(value) || /^[\t\r\n]/.test(value) ? "'" + value : value;
-  return '"' + safe.replace(/"/g, '""') + '"';
+  const safe = CSV_FORMULA_RE.test(value) || CSV_CTRL_RE.test(value) ? "'" + value : value;
+  return '"' + (safe.includes('"') ? safe.replaceAll('"', '""') : safe) + '"';
 }
 
 export function directoryExport(entries: FsEntry[], folder: string, format: "json" | "csv", now = new Date().toISOString()) {
@@ -309,15 +319,17 @@ export function uploadFolderItems(
 export type ActivityEvent = { id: string; action: string; path: string | null; actor: string; tokenId: string | null; createdAt: string };
 export type ActivityFilters = { action: string; path: string; actor: string; from: string; to: string };
 export function filterActivity(events: ActivityEvent[], filters: ActivityFilters) {
-  const start = filters.from ? new Date(filters.from + "T00:00:00").getTime() : -Infinity;
-  const end = filters.to ? new Date(filters.to + "T23:59:59.999").getTime() : Infinity;
+  const hasRange = Boolean(filters.from || filters.to);
+  const start = filters.from ? Date.parse(filters.from + "T00:00:00") : -Infinity;
+  const end = filters.to ? Date.parse(filters.to + "T23:59:59.999") : Infinity;
   const pathNeedle = filters.path.toLowerCase(), actorNeedle = filters.actor.toLowerCase();
   return events.filter((e) => {
-    const at = new Date(e.createdAt).getTime();
-    return (!filters.action || e.action === filters.action)
-      && (!pathNeedle || (e.path ?? "").toLowerCase().includes(pathNeedle))
-      && (!actorNeedle || (e.actor + " " + (e.tokenId ?? "")).toLowerCase().includes(actorNeedle))
-      && at >= start && at <= end;
+    if (filters.action && e.action !== filters.action) return false;
+    if (pathNeedle && !(e.path ?? "").toLowerCase().includes(pathNeedle)) return false;
+    if (actorNeedle && !e.actor.toLowerCase().includes(actorNeedle) && !(e.tokenId ?? "").toLowerCase().includes(actorNeedle)) return false;
+    if (!hasRange) return true;
+    const at = Date.parse(e.createdAt);
+    return at >= start && at <= end;
   });
 }
 export function activityCsv(events: ActivityEvent[]) {

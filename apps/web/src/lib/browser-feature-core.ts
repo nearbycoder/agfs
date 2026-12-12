@@ -79,7 +79,9 @@ const DECIMAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 export function decimal(raw: string) {
   if (raw.length > 1024 || !DECIMAL_RE.test(raw))
     throw new Error("Use decimal numbers with at most 1,024 characters; blanks and non-finite values are not numbers.");
-  const neg = raw.charCodeAt(0) === 45, body = neg ? raw.slice(1) : raw, eIdx = body.search(/[eE]/);
+  const neg = raw.charCodeAt(0) === 45, body = neg ? raw.slice(1) : raw;
+  let eIdx = body.indexOf("e");
+  if (eIdx < 0) eIdx = body.indexOf("E");
   const mantissa = eIdx < 0 ? body : body.slice(0, eIdx), exp = eIdx < 0 ? "0" : body.slice(eIdx + 1);
   const dot = mantissa.indexOf("."), frac = dot >= 0 ? mantissa.length - dot - 1 : 0;
   const rawDigits = dot >= 0 ? mantissa.slice(0, dot) + mantissa.slice(dot + 1) : mantissa;

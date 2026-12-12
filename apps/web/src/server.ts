@@ -3,14 +3,16 @@ import { z } from "zod";
 import { createStartHandler, defaultStreamHandler } from "@tanstack/react-start/server";
 import { createServerEntry } from "@tanstack/react-start/server-entry";
 import { getBindings } from "./lib/bindings";
-import { errorResponse, handleRouteError, isJsonRequest, parseJson, requireSameOriginMutation, securityPathname } from "./lib/http";
+import { cacheParsedJson, errorResponse, handleRouteError, isJsonRequest, parseJson, requireSameOriginMutation, securityPathname } from "./lib/http";
 import { requestContext } from "./lib/http";
 
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const handler = createStartHandler(defaultStreamHandler);
 
 const app = createServerEntry({
   async fetch(request, ...args) {
-    const pathname = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const pathname = url.pathname;
     let securityPath = pathname.toLowerCase();
     const bindings = getBindings();
     let response: Response;
@@ -18,9 +20,12 @@ const app = createServerEntry({
       securityPath = securityPathname(request);
       if (securityPath.startsWith("/api/v1/") || securityPath === "/mcp") {
         requireSameOriginMutation(request, bindings.APP_URL!);
-        if (!["GET", "HEAD", "OPTIONS"].includes(request.method) && isJsonRequest(request)) {
+        if (!SAFE_METHODS.has(request.method) && isJsonRequest(request)) {
           const body = await parseJson(request, z.unknown());
-          request = new Request(request, { body: JSON.stringify(body) });
+          if (securityPath === "/mcp") {
+            request = new Request(request, { body: JSON.stringify(body) });
+            cacheParsedJson(request, body);
+          }
         }
       }
       if (securityPath.startsWith("/api/v1/device/") || securityPath.startsWith("/api/auth/")) {
@@ -42,17 +47,17 @@ const app = createServerEntry({
     } catch (error) {
       response = handleRouteError(error);
     }
-    return withSecurityHeaders(request, response, securityPath);
+    return withSecurityHeaders(url.protocol === "https:", response, securityPath);
   },
 });
 
-function withSecurityHeaders(request: Request, response: Response, securityPath: string) {
+function withSecurityHeaders(isHttps: boolean, response: Response, securityPath: string) {
   const headers = new Headers(response.headers);
   headers.set("x-content-type-options", "nosniff");
   headers.set("x-frame-options", "DENY");
   headers.set("referrer-policy", "no-referrer");
   headers.set("permissions-policy", "camera=(), microphone=(), geolocation=()");
-  if (new URL(request.url).protocol === "https:") headers.set("strict-transport-security", "max-age=31536000");
+  if (isHttps) headers.set("strict-transport-security", "max-age=31536000");
   if (securityPath === "/mcp" || securityPath.startsWith("/api/") || securityPath.startsWith("/s/") || securityPath.startsWith("/app"))
     headers.set("cache-control", "private, no-store");
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
@@ -62,10 +67,11 @@ async function fetchRequest(
   request: Request,
   ...args: Parameters<typeof app.fetch> extends [Request, ...infer Rest] ? Rest : never
 ) {
+  const url = new URL(request.url);
   try {
-    securityPathname(request);
-  } catch (error) {
-    return withSecurityHeaders(request, handleRouteError(error), new URL(request.url).pathname.toLowerCase());
+    decodeURIComponent(url.pathname);
+  } catch {
+    return withSecurityHeaders(url.protocol === "https:", errorResponse(400, "Invalid request path"), url.pathname.toLowerCase());
   }
   return requestContext.run({ verifiedOAuth: requestContext.getStore()?.verifiedOAuth }, async () => {
     const started = Date.now();
@@ -82,7 +88,7 @@ async function fetchRequest(
       (async () => {
         if (context?.auth) {
           try {
-            await (await import("./lib/operations")).recordMetric(context.auth, new URL(request.url).pathname, response.status, Date.now() - started);
+            await (await import("./lib/operations")).recordMetric(context.auth, url.pathname, response.status, Date.now() - started);
           } catch {
             console.error("Metric recording failed");
           }

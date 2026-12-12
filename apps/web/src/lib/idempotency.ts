@@ -3,7 +3,7 @@ import { z } from "zod";
 import { hashSecret } from "@agfs/db";
 import { requireRequestAuth } from "./authz";
 import { requireStringBindings } from "./bindings";
-import { errorResponse, parseJson } from "./http";
+import { cacheParsedJson, errorResponse, parseJson } from "./http";
 import { first, rows } from "./platform-db";
 import { authorize, openDeviceToken, sealDeviceToken } from "./sql-helpers";
 import { actorId } from "./workspaces";
@@ -36,7 +36,9 @@ export async function idempotent(request: Request, execute: (request: Request) =
       throw new Response(JSON.stringify({ error: "Request still running or its outcome is uncertain; inspect the resource before using a new key" }), { status: 409, headers: { "content-type": "application/json", "retry-after": "5" } });
     return new Response(JSON.parse(openDeviceToken(existing.response, secret)).body, { status: existing.status, headers: { "content-type": "application/json", "idempotency-replayed": "true" } });
   }
-  const result = await execute(new Request(request, { body }));
+  const forwarded = new Request(request, { body });
+  cacheParsedJson(forwarded, input);
+  const result = await execute(forwarded);
   if (result.status < 500) {
     const text = await result.clone().text();
     if (text.length <= 262144)

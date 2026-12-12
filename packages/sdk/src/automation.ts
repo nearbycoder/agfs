@@ -9,6 +9,12 @@ export interface ChangeCheckpoint { version: 1; identity: ClientIdentity; path: 
 export interface ChangeBatch { changes: { seq: number; path: string; operation: string; entry: Entry | null }[]; checkpoint: ChangeCheckpoint }
 export interface DraftBatch { name: string; path: string; changes: { path: string; operation: "write" | "delete"; content?: string; contentType?: string }[] }
 
+const textEncoder = new TextEncoder();
+const ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
+const CTRL_RE = /[\x00-\x1f\x7f]/;
+const TIMESTAMP_RE = /^\d{1,16}$/;
+const SIG_V1_RE = /^v1=[0-9a-f]{64}$/;
+
 export async function copyFile(source: AgfsClient, destination: AgfsClient, from: string, to: string, options: { maxBytes?: number; ifMatch?: string | null } = {}): Promise<Entry> {
   remotePath(from); remotePath(to);
   const max = integer(options.maxBytes ?? 1024 ** 3, "maxBytes", 0, 20 * 1024 ** 3), entry = await fileEntry(source, from);
@@ -35,7 +41,7 @@ export async function publishText(client: AgfsClient, path: string, text: string
   remotePath(path);
   const max = integer(options.maxBytes ?? 1048576, "maxBytes", 1, 8388608);
   if (typeof text !== "string" || text.length > max) throw new ResourceLimitError("Text exceeds maxBytes");
-  const bytes = new TextEncoder().encode(text);
+  const bytes = textEncoder.encode(text);
   if (bytes.length > max) throw new ResourceLimitError("Text exceeds maxBytes");
   if (utf8(bytes) !== text) throw new TypeError("Text contains an unpaired Unicode surrogate");
   const current = await currentText(client, path, max);
@@ -49,12 +55,15 @@ export function jsonValue(value: unknown, depth = 0, ancestors = new Set<object>
   if (depth > 64) throw new TypeError("JSON nesting exceeds 64 levels");
   if (value === null || typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return;
   if (typeof value !== "object" || ancestors.has(value)) throw new TypeError("Value cannot be represented exactly as JSON");
-  if (!Array.isArray(value) && ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new TypeError("Expected a plain JSON object");
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) throw new TypeError("Expected a plain JSON object");
+  }
   if (Object.getOwnPropertySymbols(value).length) throw new TypeError("Symbol keys cannot be serialized as JSON");
   ancestors.add(value);
   const descriptors = Object.getOwnPropertyDescriptors(value);
   if (Array.isArray(value)) {
-    if (Object.keys(descriptors).some(k => k !== "length" && (!/^(0|[1-9]\d*)$/.test(k) || Number(k) >= value.length))) throw new TypeError("Extra array properties cannot be serialized as JSON");
+    if (Object.keys(descriptors).some(k => k !== "length" && (!ARRAY_INDEX_RE.test(k) || Number(k) >= value.length))) throw new TypeError("Extra array properties cannot be serialized as JSON");
     for (let i = 0; i < value.length; i++) {
       const d = descriptors[String(i)];
       if (!d) throw new TypeError("Sparse JSON array");
@@ -90,7 +99,7 @@ export async function transformJson(client: AgfsClient, path: string, transform:
   const before = JSON.stringify(original), value = await transform(original); jsonValue(value);
   const serialized = JSON.stringify(value);
   if (serialized === before) return { changed: false, entry: current.entry };
-  const bytes = new TextEncoder().encode(serialized);
+  const bytes = textEncoder.encode(serialized);
   if (bytes.length > max) throw new ResourceLimitError("Transformed JSON exceeds maxBytes");
   return { changed: true, entry: await client.upload(path, bytes, { ifMatch: current.entry.etag!, contentType: "application/json" }) };
 }
@@ -102,7 +111,7 @@ export async function* changeBatches(client: AgfsClient, path: string, options: 
   if (options.checkpoint !== undefined) {
     const v = plainFields(options.checkpoint, ["version", "identity", "path", "since", "through", "complete"], "Invalid change checkpoint");
     const id = plainFields(v.identity, ["origin", "account", "workspace"], "Invalid change checkpoint");
-    const okId = (s: unknown) => typeof s === "string" && s.length > 0 && s.length <= 256 && !/[\x00-\x1f\x7f]/.test(s);
+    const okId = (s: unknown) => typeof s === "string" && s.length > 0 && s.length <= 256 && !CTRL_RE.test(s);
     if (v.version !== 1 || v.path !== path || typeof v.complete !== "boolean" || options.since !== undefined ||
         id.origin !== client.baseUrl || !okId(id.account) || !(id.workspace === null || okId(id.workspace)))
       throw new TypeError("Change checkpoint belongs to another scope");
@@ -178,15 +187,19 @@ export async function withRun<T>(client: AgfsClient, name: string, path: string,
 export async function verifyWebhook(secret: string, rawBody: Uint8Array, headers: { timestamp: string; signature: string }, options: { nowSeconds?: number; toleranceSeconds?: number; maxBytes?: number } = {}): Promise<boolean> {
   const max = integer(options.maxBytes ?? 1048576, "maxBytes", 1, 8388608), tolerance = integer(options.toleranceSeconds ?? 300, "toleranceSeconds", 0, 3600);
   const now = options.nowSeconds ?? Math.floor(Date.now() / 1000); integer(now, "nowSeconds", 0, Number.MAX_SAFE_INTEGER);
-  if (!secret || secret.length > 4096 || rawBody.byteLength > max || typeof headers.timestamp !== "string" || !/^\d{1,16}$/.test(headers.timestamp) || typeof headers.signature !== "string" || headers.signature.length > 160) return false;
+  if (!secret || secret.length > 4096 || rawBody.byteLength > max || typeof headers.timestamp !== "string" || !TIMESTAMP_RE.test(headers.timestamp) || typeof headers.signature !== "string" || headers.signature.length > 160) return false;
   const timestamp = Number(headers.timestamp);
   if (!Number.isSafeInteger(timestamp) || Math.abs(now - timestamp) > tolerance) return false;
   const signatures = headers.signature.split(",");
-  if (signatures.length > 2 || signatures.some(s => !/^v1=[0-9a-f]{64}$/.test(s))) return false;
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  const prefix = new TextEncoder().encode(`${headers.timestamp}.`), message = new Uint8Array(prefix.length + rawBody.length);
+  if (signatures.length > 2 || signatures.some(s => !SIG_V1_RE.test(s))) return false;
+  const key = await crypto.subtle.importKey("raw", textEncoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const prefix = textEncoder.encode(`${headers.timestamp}.`), message = new Uint8Array(prefix.length + rawBody.length);
   message.set(prefix); message.set(rawBody, prefix.length);
   let valid = false;
-  for (const sig of signatures) if (await crypto.subtle.verify("HMAC", key, Uint8Array.from(sig.slice(3).match(/../g)!, v => parseInt(v, 16)), message)) valid = true;
+  const sigBytes = new Uint8Array(32);
+  for (const sig of signatures) {
+    for (let i = 0; i < 32; i++) sigBytes[i] = parseInt(sig.slice(3 + i * 2, 5 + i * 2), 16);
+    if (await crypto.subtle.verify("HMAC", key, sigBytes, message)) valid = true;
+  }
   return valid;
 }

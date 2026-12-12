@@ -14,42 +14,64 @@ const name = z.string().trim().min(1).max(100);
 const id = z.string().regex(/^[a-zA-Z0-9_-]+$/).max(128);
 const limit = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable();
 const WEBHOOK_EVENTS = ["*", "upload.commit", "move", "trash", "mkdir", "file.tag", "run.start", "run.complete", "draft.apply", "recovery.restore"] as const;
+const PERSONAL_ROUTES = new Set(["/workspaces", "/workspaces/select", "/invites/accept", "/oauth/consent"]);
+
+const oauthConsentSchema = z.object({ accept: z.boolean(), oauthQuery: z.string().max(10000), workspace: id.or(z.literal("personal")), path: pathSchema, permissions: z.array(z.enum(["read", "write", "delete", "share"])).max(4) });
+const workspaceCreateSchema = z.object({ name });
+const workspaceSelectSchema = z.object({ workspace: id });
+const workspaceUpdateSchema = z.object({ name, paused: z.boolean(), storageLimit: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) });
+const memberUpdateSchema = z.object({ userId: id, role: z.enum(["editor", "viewer"]).nullable() });
+const inviteCreateSchema = z.object({ email: z.email().max(254), role: z.enum(["editor", "viewer"]), sendEmail: z.boolean().default(false) });
+const inviteAcceptSchema = z.object({ token: id });
+const tagsUpdateSchema = z.object({ path: pathSchema, tags: z.array(z.string().trim().min(1).max(40)).max(20) });
+const runCreateSchema = z.object({ name, path: pathSchema, metadata: z.record(z.string().max(80), z.string().max(1000)).default({}), retentionDays: z.number().int().min(1).max(90).default(30), inputs: z.array(pathSchema).max(50).default([]) });
+const draftCreateSchema = z.object({ name, path: pathSchema });
+const draftChangeSchema = z.object({ path: pathSchema, operation: z.enum(["write", "delete"]), content: z.string().max(8192).optional(), contentType: z.string().max(255).default("text/plain") });
+const draftReviewSchema = z.object({ accept: z.boolean() });
+const webhookCreateSchema = z.object({ url: z.url().max(2048), path: pathSchema, events: z.array(z.enum(WEBHOOK_EVENTS)).min(1).max(12) });
+const webhookToggleSchema = z.object({ enabled: z.boolean() });
+const budgetUpdateSchema = z.object({ paused: z.boolean(), storageLimit: limit, uploadLimit: limit, operationLimit: limit });
+
+const RUN_ROUTE_RE = /^\/runs\/([\w-]+)(\/complete)?$/;
+const DRAFT_ROUTE_RE = /^\/drafts\/([\w-]+)(?:\/(changes|review|apply))?$/;
+const WEBHOOK_ROUTE_RE = /^\/webhooks\/([\w-]+)(\/deliveries)?$/;
+const DELIVERY_RETRY_RE = /^\/deliveries\/([\w-]+)\/retry$/;
+const BUDGET_ROUTE_RE = /^\/budgets\/([\w-]+)$/;
 
 export async function platformApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url), prefix = "/api/v1/platform", path = url.pathname.slice(prefix.length), method = request.method;
   if (!url.pathname.startsWith(prefix + "/")) return null;
-  const personal = ["/workspaces", "/workspaces/select", "/invites/accept", "/oauth/consent"].includes(path);
-  const auth = await requireRequestAuth(request, personal);
+  const auth = await requireRequestAuth(request, PERSONAL_ROUTES.has(path));
   const extension = await dispatchPlatformExtension(request, auth, path);
   if (extension) return extension;
 
   if (path === "/oauth/consent" && method === "POST") {
-    const input = await parseJson(request, z.object({ accept: z.boolean(), oauthQuery: z.string().max(10000), workspace: id.or(z.literal("personal")), path: pathSchema, permissions: z.array(z.enum(["read", "write", "delete", "share"])).max(4) }));
+    const input = await parseJson(request, oauthConsentSchema);
     return (await import("./oauth")).consentOAuth(request, auth, input);
   }
   if (path === "/workspaces") {
     if (method === "GET") return json({ workspaces: await workspaces.listWorkspaces(auth) });
-    if (method === "POST") return json(await workspaces.createWorkspace(auth, (await parseJson(request, z.object({ name }))).name), { status: 201 });
+    if (method === "POST") return json(await workspaces.createWorkspace(auth, (await parseJson(request, workspaceCreateSchema)).name), { status: 201 });
   }
   if (path === "/workspaces/select" && method === "POST") {
     if (auth.authSource !== "session") throw errorResponse(403, "Choose a workspace in the browser");
-    const { workspace } = await parseJson(request, z.object({ workspace: id }));
+    const { workspace } = await parseJson(request, workspaceSelectSchema);
     const headers = new Headers(request.headers);
     headers.set("x-agfs-workspace", workspace);
     await workspaces.selectNamespace(new Request(request.url, { headers }), auth);
     return json({ ok: true }, { headers: { "set-cookie": `agfs_workspace=${workspace}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${url.protocol === "https:" ? "; Secure" : ""}` } });
   }
   if (path === "/workspace" && method === "PATCH")
-    return json(await workspaces.updateWorkspace(auth, await parseJson(request, z.object({ name, paused: z.boolean(), storageLimit: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }))));
+    return json(await workspaces.updateWorkspace(auth, await parseJson(request, workspaceUpdateSchema)));
   if (path === "/members") {
     if (method === "GET") return json({ members: await workspaces.members(auth) });
     if (method === "PATCH") {
-      const v = await parseJson(request, z.object({ userId: id, role: z.enum(["editor", "viewer"]).nullable() }));
+      const v = await parseJson(request, memberUpdateSchema);
       return json(await workspaces.updateMember(auth, v.userId, v.role));
     }
   }
   if (path === "/invites" && method === "POST") {
-    const v = await parseJson(request, z.object({ email: z.email().max(254), role: z.enum(["editor", "viewer"]), sendEmail: z.boolean().default(false) }));
+    const v = await parseJson(request, inviteCreateSchema);
     const invite = await workspaces.inviteMember(auth, v.email, v.role);
     let emailSent = false, emailError: string | undefined;
     if (v.sendEmail) {
@@ -59,70 +81,70 @@ export async function platformApi(request: Request): Promise<Response | null> {
     return json({ ...invite, emailSent, emailError }, { status: 201 });
   }
   if (path === "/invites/accept" && method === "POST")
-    return json(await workspaces.acceptInvite(auth, (await parseJson(request, z.object({ token: id }))).token));
+    return json(await workspaces.acceptInvite(auth, (await parseJson(request, inviteAcceptSchema)).token));
   if (path === "/search" && method === "GET")
     return json(await search.searchFiles(auth, searchInputSchema.parse(Object.fromEntries(url.searchParams))));
   if (path === "/tags" && method === "PUT") {
-    const v = await parseJson(request, z.object({ path: pathSchema, tags: z.array(z.string().trim().min(1).max(40)).max(20) }));
+    const v = await parseJson(request, tagsUpdateSchema);
     auditOperation("file.tag", v.path);
     return json(await search.tagFile(auth, v.path, v.tags));
   }
   if (path === "/runs") {
     if (method === "GET") return json(await runs.listRuns(auth, url.searchParams.get("cursor") ?? undefined));
     if (method === "POST") {
-      const v = await parseJson(request, z.object({ name, path: pathSchema, metadata: z.record(z.string().max(80), z.string().max(1000)).default({}), retentionDays: z.number().int().min(1).max(90).default(30), inputs: z.array(pathSchema).max(50).default([]) }));
+      const v = await parseJson(request, runCreateSchema);
       auditOperation("run.start", v.path);
       return json(await runs.createRun(auth, v), { status: 201 });
     }
   }
-  const run = /^\/runs\/([\w-]+)(\/complete)?$/.exec(path);
+  const run = RUN_ROUTE_RE.exec(path);
   if (run) {
     if (!run[2] && method === "GET") return json(await runs.getRun(auth, run[1]));
     if (run[2] && method === "POST") {
       const r = await runs.getRun(auth, run[1]);
       auditOperation("run.complete", r.path_prefix);
-      return json(await runs.finishRun(auth, run[1]));
+      return json(await runs.finishRun(auth, run[1], r));
     }
   }
   if (path === "/drafts") {
     if (method === "GET") return json(await drafts.listDrafts(auth, url.searchParams.get("cursor") ?? undefined));
     if (method === "POST") {
-      const v = await parseJson(request, z.object({ name, path: pathSchema }));
+      const v = await parseJson(request, draftCreateSchema);
       auditOperation("draft.create", v.path);
       return json(await drafts.createDraft(auth, v.name, v.path), { status: 201 });
     }
   }
-  const draft = /^\/drafts\/([\w-]+)(?:\/(changes|review|apply))?$/.exec(path);
+  const draft = DRAFT_ROUTE_RE.exec(path);
   if (draft) {
     if (!draft[2] && method === "GET") return json(await drafts.draftDetail(auth, draft[1]));
     if (draft[2] === "changes" && method === "PUT") {
-      const v = await parseJson(request, z.object({ path: pathSchema, operation: z.enum(["write", "delete"]), content: z.string().max(8192).optional(), contentType: z.string().max(255).default("text/plain") }));
+      const v = await parseJson(request, draftChangeSchema);
       auditOperation("draft.change", v.path);
       return json(await drafts.changeDraft(auth, draft[1], v));
     }
     if (draft[2] === "review" && method === "POST")
-      return json(await drafts.reviewDraft(auth, draft[1], (await parseJson(request, z.object({ accept: z.boolean() }))).accept));
+      return json(await drafts.reviewDraft(auth, draft[1], (await parseJson(request, draftReviewSchema)).accept));
     if (draft[2] === "apply" && method === "POST") {
       const d = await drafts.draft(auth, draft[1]);
       auditOperation("draft.apply", d.path_prefix);
-      return json(await drafts.applyDraft(auth, draft[1]));
+      return json(await drafts.applyDraft(auth, draft[1], d));
     }
   }
   if (path === "/webhooks") {
     if (method === "GET") return json({ webhooks: await webhooks.listWebhooks(auth) });
-    if (method === "POST") return json(await webhooks.createWebhook(auth, await parseJson(request, z.object({ url: z.url().max(2048), path: pathSchema, events: z.array(z.enum(WEBHOOK_EVENTS)).min(1).max(12) }))), { status: 201 });
+    if (method === "POST") return json(await webhooks.createWebhook(auth, await parseJson(request, webhookCreateSchema)), { status: 201 });
   }
-  const hook = /^\/webhooks\/([\w-]+)(\/deliveries)?$/.exec(path);
+  const hook = WEBHOOK_ROUTE_RE.exec(path);
   if (hook) {
     if (hook[2] && method === "GET") return json({ deliveries: await webhooks.webhookDeliveries(auth, hook[1]) });
-    if (!hook[2] && method === "PATCH") return json(await webhooks.setWebhook(auth, hook[1], (await parseJson(request, z.object({ enabled: z.boolean() }))).enabled));
+    if (!hook[2] && method === "PATCH") return json(await webhooks.setWebhook(auth, hook[1], (await parseJson(request, webhookToggleSchema)).enabled));
   }
-  const delivery = /^\/deliveries\/([\w-]+)\/retry$/.exec(path);
+  const delivery = DELIVERY_RETRY_RE.exec(path);
   if (delivery && method === "POST") return json(await webhooks.retryWebhook(auth, delivery[1]));
   if (path === "/budgets" && method === "GET") return json({ agents: await listBudgets(auth), day: usageDay() });
-  const budget = /^\/budgets\/([\w-]+)$/.exec(path);
+  const budget = BUDGET_ROUTE_RE.exec(path);
   if (budget && method === "PUT")
-    return json(await updateBudget(auth, budget[1], await parseJson(request, z.object({ paused: z.boolean(), storageLimit: limit, uploadLimit: limit, operationLimit: limit }))));
+    return json(await updateBudget(auth, budget[1], await parseJson(request, budgetUpdateSchema)));
   throw errorResponse(405, "Method or route not supported");
 }
 

@@ -30,16 +30,19 @@ export function renderEntries(entries: FsEntry[]) {
   return entries.map((e) => `${e.path}\t${e.kind}\t${e.size == null ? "folder" : `${e.size} bytes`}`).join("\n");
 }
 
-function renderTreeNode(node: FsTreeNode, prefix: string, isLast: boolean): string[] {
-  const lines = [`${prefix ? `${prefix}${isLast ? "└─ " : "├─ "}` : ""}${node.name}${node.kind === "folder" ? "/" : ""}`];
+function appendTreeNode(out: string[], node: FsTreeNode, prefix: string, isLast: boolean): void {
+  out.push(`${prefix ? `${prefix}${isLast ? "└─ " : "├─ "}` : ""}${node.name}${node.kind === "folder" ? "/" : ""}`);
   const nextPrefix = prefix ? `${prefix}${isLast ? "   " : "│  "}` : "";
   const children = (node.children ?? []) as FsTreeNode[];
-  children.forEach((child, i) => lines.push(...renderTreeNode(child, nextPrefix, i === children.length - 1)));
-  return lines;
+  for (let i = 0; i < children.length; i++) appendTreeNode(out, children[i], nextPrefix, i === children.length - 1);
 }
 
-export const renderTree = (nodes: FsTreeNode[]) =>
-  nodes.length ? nodes.flatMap((n, i) => renderTreeNode(n, "", i === nodes.length - 1)).join("\n") : "(empty)";
+export function renderTree(nodes: FsTreeNode[]): string {
+  if (!nodes.length) return "(empty)";
+  const lines: string[] = [];
+  for (let i = 0; i < nodes.length; i++) appendTreeNode(lines, nodes[i], "", i === nodes.length - 1);
+  return lines.join("\n");
+}
 
 function formatDuration(ms: number): string {
   if (ms < 1000) return "<1s";

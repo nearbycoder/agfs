@@ -47,11 +47,13 @@ export async function dispatchBackground(ownerId?: string) {
   let candidates: Work[], cursor = "";
   if (ownerId) {
     const policy = await first(sql`SELECT indexing_paused,webhooks_paused FROM resource_policies WHERE owner_id=${ownerId}`);
-    candidates = [];
-    for (const kind of ["index", "webhook"]) {
-      if (kind === "index" ? policy?.indexing_paused : policy?.webhooks_paused) continue;
-      candidates.push(...await rows<Work>(sql`SELECT id,kind,owner_id,due_at,generation FROM resource_work WHERE owner_id=${ownerId} AND kind=${kind} AND due_at<=${at} ORDER BY due_at,id LIMIT 50`));
-    }
+    const activeKinds = (["index", "webhook"] as const).filter((kind) => !(kind === "index" ? policy?.indexing_paused : policy?.webhooks_paused));
+    const batches = await Promise.all(
+      activeKinds.map((kind) =>
+        rows<Work>(sql`SELECT id,kind,owner_id,due_at,generation FROM resource_work WHERE owner_id=${ownerId} AND kind=${kind} AND due_at<=${at} ORDER BY due_at,id LIMIT 50`),
+      ),
+    );
+    candidates = batches.flat();
     candidates.sort((a, b) => a.due_at - b.due_at || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     candidates = candidates.slice(0, 50);
   } else {
@@ -71,8 +73,13 @@ export async function dispatchBackground(ownerId?: string) {
   const [claimed] = await atomicBatch(statements);
   if (!claimed.results.length) return { examined: candidates.length, dispatched: 0 };
   await queue.sendBatch(claimed.results.map((r) => ({ body: { id: r.id, kind: r.kind, generation: r.generation } })));
-  const owners = [...new Set(claimed.results.map((r) => String(r.owner_id)))];
-  await rows(sql`INSERT INTO resource_owner_progress(owner_id,last_dispatch_at,dispatched) SELECT value,${at},(SELECT count(*) FROM json_each(${JSON.stringify(claimed.results)}) j WHERE json_extract(j.value,'$.owner_id')=o.value) FROM json_each(${JSON.stringify(owners)}) o WHERE true ON CONFLICT(owner_id) DO UPDATE SET last_dispatch_at=excluded.last_dispatch_at,dispatched=dispatched+excluded.dispatched`);
+  const ownerCounts = new Map<string, number>();
+  for (const r of claimed.results) {
+    const oid = String(r.owner_id);
+    ownerCounts.set(oid, (ownerCounts.get(oid) ?? 0) + 1);
+  }
+  const ownerProgress = Array.from(ownerCounts, ([owner_id, count]) => ({ owner_id, count }));
+  await rows(sql`INSERT INTO resource_owner_progress(owner_id,last_dispatch_at,dispatched) SELECT json_extract(o.value,'$.owner_id'),${at},json_extract(o.value,'$.count') FROM json_each(${JSON.stringify(ownerProgress)}) o WHERE true ON CONFLICT(owner_id) DO UPDATE SET last_dispatch_at=excluded.last_dispatch_at,dispatched=dispatched+excluded.dispatched`);
   return { examined: candidates.length, dispatched: claimed.results.length };
 }
 
@@ -235,9 +242,10 @@ async function cleanupMutations(task: Task, rows: Row[], before: string | number
 export async function cleanupTurn(startCycle: boolean, at = Date.now()) {
   const states = (await rows(sql`SELECT task,cutoff,cursor_expiry,cursor_rowid,revision FROM resource_cleanup LIMIT 19`)) as State[];
   if (!startCycle && !states.length) return { active: false, uploads: 0, recovery: 0 };
+  const stateByTask = new Map(states.map((row) => [row.task, row]));
   const counts = { active: true, uploads: 0, recovery: 0 };
   for (const task of TASKS) {
-    const state = states.find((row) => row.task === task.name);
+    const state = stateByTask.get(task.name);
     if (!startCycle && !state) continue;
     let before = state?.cutoff ?? taskCutoff(task, at);
     let pageRows = await cleanupPage(task, before, state);

@@ -42,15 +42,19 @@ export async function restoreRecovery(auth: RequestAuth, id: string, destination
   if (!selected.length) throw errorResponse(404, "Recovery item not found");
   selected.sort((a, b) => a.path.length - b.path.length);
   for (const r of selected) { authorize(auth, "read", r.path); authorize(auth, "write", `${target}${r.path.slice(record.path.length)}`); }
-  const ancestors = folderChainStatements(auth.user.id, getParentPath(target) ?? "/"), [ancestorConflict] = ancestors;
+  const parentTarget = getParentPath(target) ?? "/";
+  const ancestors = parentTarget === "/" ? [] : folderChainStatements(auth.user.id, parentTarget);
+  const ancestorConflict = ancestors[0];
   try {
-    const availableAt = sql`max(${Date.now()}, CAST(round((julianday('now') - 2440587.5) * 86400000) AS INTEGER))`;
+    const at = Date.now();
+    const availableAt = sql`max(${at}, CAST(round((julianday('now') - 2440587.5) * 86400000) AS INTEGER))`;
+    const conflictGuard = ancestorConflict ? sql`AND NOT EXISTS(${ancestorConflict})` : sql``;
     const results = await atomicBatch([
       ...ancestors,
       ...selected.flatMap((row) => {
         const path = `${target}${row.path.slice(record.path.length)}`, parent = getParentPath(path) ?? "/";
         return [
-          sql`INSERT INTO entries(id,owner_id,path,parent_path,name,kind,size,content_type,etag,r2_key,created_at,updated_at) VALUES (${createAgfsId("ent")},(SELECT owner_id FROM recovery WHERE id=${row.id} AND owner_id=${auth.user.id} AND expires_at>${availableAt} AND NOT EXISTS(${ancestorConflict}) AND (${parent}='/' OR EXISTS(SELECT 1 FROM entries p WHERE p.owner_id=${auth.user.id} AND p.path=${parent} AND p.kind='folder'))),${path},${parent},${getBaseName(path)},${row.kind},${row.size},${row.contentType},${row.etag},${row.r2Key},${row.createdAt.getTime()},${Date.now()}) RETURNING id`,
+          sql`INSERT INTO entries(id,owner_id,path,parent_path,name,kind,size,content_type,etag,r2_key,created_at,updated_at) VALUES (${createAgfsId("ent")},(SELECT owner_id FROM recovery WHERE id=${row.id} AND owner_id=${auth.user.id} AND expires_at>${availableAt} ${conflictGuard} AND (${parent}='/' OR EXISTS(SELECT 1 FROM entries p WHERE p.owner_id=${auth.user.id} AND p.path=${parent} AND p.kind='folder'))),${path},${parent},${getBaseName(path)},${row.kind},${row.size},${row.contentType},${row.etag},${row.r2Key},${row.createdAt.getTime()},${at}) RETURNING id`,
           db.delete(recovery).where(and(eq(recovery.ownerId, auth.user.id), eq(recovery.id, row.id))),
         ];
       }),

@@ -1,10 +1,13 @@
 import { SQL } from "drizzle-orm";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { requireResourceBindings } from "./bindings";
+
+const sqliteDialect = new SQLiteSyncDialect();
+
 export async function rows<T = Record<string, any>>(
   statement: SQL,
 ): Promise<T[]> {
-  const query = new SQLiteSyncDialect().sqlToQuery(statement);
+  const query = sqliteDialect.sqlToQuery(statement);
   const result = await requireResourceBindings("DB")
     .DB.prepare(query.sql)
     .bind(...query.params)

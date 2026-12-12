@@ -16,7 +16,7 @@ export class MetadataRequestLifecycle {
     try {
       const upstream = await this.forward(request);
       const body = await upstream.arrayBuffer();
-      const noBody = request.method === "HEAD" || [204, 205, 304].includes(upstream.status);
+      const noBody = request.method === "HEAD" || upstream.status === 204 || upstream.status === 205 || upstream.status === 304;
       return new Response(noBody ? null : body, { status: upstream.status, statusText: upstream.statusText, headers: upstream.headers });
     } finally {
       if (--this.activeRequests === 0) {

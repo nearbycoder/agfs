@@ -1,6 +1,6 @@
-import { and, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
 import type { ApiTokenRecord, SessionUser } from "@agfs/contracts";
-import { apiTokens, createAgfsId, createApiTokenValue, createDeviceCode, createUserCode, deviceCodes, hashSecret, normalizeAgfsPath, now, parseTtl, secretPrefix, users, verifyHash } from "@agfs/db";
+import { apiTokens, createAgfsId, createApiTokenValue, createDeviceCode, createUserCode, deviceCodes, hashSecret, normalizeAgfsPath, now, parseTtl, secretPrefix, verifyHash } from "@agfs/db";
 import { auth } from "./auth";
 import { requireStringBindings } from "./bindings";
 import { db } from "./db";
@@ -39,8 +39,10 @@ export async function resolveRequestAuth(request: Request): Promise<RequestAuth 
   const tokenHash = hashSecret(bearer), nowMs = Date.now();
   const record = await first(sql`SELECT t.id, t.owner_id AS ownerId, t.label, t.prefix, t.path_prefix AS pathPrefix,
     t.issued_by AS issuedBy, t.paused, t.permissions, t.token_hash AS tokenHash, t.last_used_at AS lastUsedAt,
-    u.id AS userId, u.name AS userName, u.email AS userEmail, u.image AS userImage, a.token_hash AS aliasHash
+    u.id AS userId, u.name AS userName, u.email AS userEmail, u.image AS userImage, a.token_hash AS aliasHash,
+    iu.id AS issuerId, iu.name AS issuerName, iu.email AS issuerEmail, iu.image AS issuerImage
     FROM api_tokens t JOIN user u ON u.id = t.owner_id
+    LEFT JOIN user iu ON iu.id = t.issued_by AND t.issued_by != t.owner_id
     LEFT JOIN token_rotation_aliases a ON a.token_id = t.id AND a.token_hash = ${tokenHash} AND a.expires_at > ${nowMs}
     WHERE (t.token_hash = ${tokenHash} OR a.token_id IS NOT NULL) AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ${nowMs}) LIMIT 1`);
   if (!record || record.paused || !(verifyHash(bearer, record.tokenHash) || (record.aliasHash && verifyHash(bearer, record.aliasHash))))
@@ -50,8 +52,13 @@ export async function resolveRequestAuth(request: Request): Promise<RequestAuth 
     await db.update(apiTokens).set({ lastUsedAt: new Date(nowMs) }).where(and(eq(apiTokens.id, record.id), or(isNull(apiTokens.lastUsedAt), lte(apiTokens.lastUsedAt, new Date(nowMs - 60000)))));
   }
   const user = mapUser({ id: record.userId, name: record.userName, email: record.userEmail, image: record.userImage });
-  const issuerRow = record.issuedBy && record.issuedBy !== record.userId ? (await db.select().from(users).where(eq(users.id, record.issuedBy)))[0] : null;
-  const issuer = !record.issuedBy ? null : record.issuedBy === record.userId ? user : issuerRow ? mapUser(issuerRow) : null;
+  const issuer = !record.issuedBy
+    ? null
+    : record.issuedBy === record.userId
+      ? user
+      : record.issuerId
+        ? mapUser({ id: record.issuerId, name: record.issuerName, email: record.issuerEmail, image: record.issuerImage })
+        : null;
   return {
     actor: issuer ?? undefined, workspaceId: record.userId.startsWith("ws_") ? record.userId : undefined,
     authSource: "api-token", tokenId: record.id, tokenLabel: record.label, pathPrefix: record.pathPrefix,
@@ -77,8 +84,8 @@ export async function requireRequestAuth(request: Request, personal = false, cha
 }
 
 export async function listApiTokens(ownerId: string): Promise<ApiTokenRecord[]> {
-  const rows = await db.select().from(apiTokens).where(eq(apiTokens.ownerId, ownerId));
-  return rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map((r) => ({
+  const rows = await db.select().from(apiTokens).where(eq(apiTokens.ownerId, ownerId)).orderBy(desc(apiTokens.createdAt));
+  return rows.map((r) => ({
     id: r.id, label: r.label, pathPrefix: r.pathPrefix, permissions: JSON.parse(r.permissions), prefix: r.prefix,
     lastUsedAt: r.lastUsedAt?.toISOString() ?? null, expiresAt: r.expiresAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(), revokedAt: r.revokedAt?.toISOString() ?? null,

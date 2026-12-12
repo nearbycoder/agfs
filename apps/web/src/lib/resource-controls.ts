@@ -27,6 +27,14 @@ export function resourcePath(auth: RequestAuth, path: string) {
   return normalized;
 }
 
+const CURSOR_NUM_RE = /^\d{0,16}$/;
+const CURSOR_B64_RE = /^[A-Za-z0-9_-]*$/;
+const INDEXABLE_TYPE_RE = /^(text\/|application\/(json|xml|javascript|x-yaml))/;
+const TOKEN_PART_RE = /^[A-Za-z0-9_-]+$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const ALERT_ROUTE_RE = /^\/alerts\/([\w-]{1,128})\/(acknowledge|snooze)$/;
+const NON_AUDIT_PATHS = new Set(["/budgets/preflight", "/index", "/uploads", "/retention/references"]);
+
 export function resourceCursor(cursor: string | undefined, scope: unknown[], base = "") {
   const key = hashSecret(JSON.stringify(scope));
   let value: { key: string; after: string; at?: number; until?: number } | undefined;
@@ -34,7 +42,7 @@ export function resourceCursor(cursor: string | undefined, scope: unknown[], bas
     try {
       if (cursor.length > OPERATIONS_CURSOR_MAX_LENGTH) throw new Error();
       const parts = cursor.split(".");
-      if (parts.length !== 4 || parts[0] !== key || !/^\d{0,16}$/.test(parts[1]) || !/^\d{0,16}$/.test(parts[2]) || !/^[A-Za-z0-9_-]*$/.test(parts[3])) throw new Error();
+      if (parts.length !== 4 || parts[0] !== key || !CURSOR_NUM_RE.test(parts[1]) || !CURSOR_NUM_RE.test(parts[2]) || !CURSOR_B64_RE.test(parts[3])) throw new Error();
       const bytes = Buffer.from(parts[3], "base64url");
       if (bytes.length % 2 || bytes.toString("base64url") !== parts[3]) throw new Error();
       value = { key, after: base + bytes.toString("utf16le"), ...(parts[1] ? { at: Number(parts[1]) } : {}), ...(parts[2] ? { until: Number(parts[2]) } : {}) };
@@ -74,7 +82,7 @@ export function indexingReason(entry: { kind: string; size: number; contentType:
   if (entry.kind !== "file") return "folder";
   if (policy.mode === "metadata") return "metadata-policy";
   if (entry.size > policy.maxTextBytes) return "size-policy";
-  if (!/^(text\/|application\/(json|xml|javascript|x-yaml))/.test(entry.contentType ?? "")) return "unsupported-type";
+  if (!INDEXABLE_TYPE_RE.test(entry.contentType ?? "")) return "unsupported-type";
   return "eligible";
 }
 
@@ -101,12 +109,12 @@ const reindexSig = (payload: string) =>
 function verifyReindexReview(token: string | undefined, scope: string): Review {
   if (!token || token.length > 512) throw reindexChanged();
   const [payload, signed, extra] = token.split(".");
-  if (!payload || !signed || extra !== undefined || !/^[A-Za-z0-9_-]+$/.test(payload + signed)) throw reindexChanged();
+  if (!payload || !signed || extra !== undefined || !TOKEN_PART_RE.test(payload + signed)) throw reindexChanged();
   const supplied = Buffer.from(signed, "base64url"), expected = reindexSig(payload);
   if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) throw reindexChanged();
   let review: Review;
   try { review = JSON.parse(Buffer.from(payload, "base64url").toString()); } catch { throw reindexChanged(); }
-  if (review.v !== 1 || review.scope !== scope || !Number.isSafeInteger(review.expiresAt) || review.expiresAt <= Date.now() || typeof review.page !== "string" || !/^[a-f0-9]{64}$/.test(review.page))
+  if (review.v !== 1 || review.scope !== scope || !Number.isSafeInteger(review.expiresAt) || review.expiresAt <= Date.now() || typeof review.page !== "string" || !SHA256_HEX_RE.test(review.page))
     throw reindexChanged();
   return review;
 }
@@ -163,7 +171,12 @@ export async function maintenanceStatus(auth: RequestAuth) {
     sql`SELECT due_at AS dueAt FROM resource_work WHERE owner_id=${auth.user.id} AND kind='webhook' ORDER BY due_at,id LIMIT 51`,
     sql`SELECT due_at AS dueAt FROM resource_health_queue WHERE owner_id=${auth.user.id}`,
   ]);
-  const backlog = (items: Record<string, any>[]) => ({ pendingAtLeast: Math.min(items.length, 50), hasMore: items.length > 50, dueAtLeast: Math.min(items.filter((i) => i.dueAt <= at).length, 50), nextDueAt: items[0]?.dueAt ?? null });
+  const backlog = (items: Record<string, any>[]) => {
+    let dueCount = 0;
+    const capped = Math.min(items.length, 50);
+    for (let i = 0; i < capped && items[i].dueAt <= at; i++) dueCount++;
+    return { pendingAtLeast: capped, hasMore: items.length > 50, dueAtLeast: dueCount, nextDueAt: items[0]?.dueAt ?? null };
+  };
   return {
     generatedAt: at, progress: progress.results[0] ?? null, indexing: backlog(index.results), webhooks: backlog(webhook.results),
     health: health.results[0] ?? null, turnLimits: { backgroundCandidates: 50, healthOwners: 100 }, backlogIsLowerBound: true,
@@ -331,15 +344,16 @@ export async function cleanupWebhookHistory(auth: RequestAuth, ids: string[], dr
   authorize(auth, "manage");
   const encoded = JSON.stringify(ids);
   const eligible = await rows(sql`SELECT d.id,d.status,length(CAST(d.payload AS BLOB)) AS payloadBytes FROM json_each(${encoded}) j JOIN webhook_deliveries d ON d.id=j.value JOIN webhooks w ON w.id=d.webhook_id WHERE w.owner_id=${auth.user.id} AND d.status IN ('delivered','failed')`);
-  const deleted = dryRun ? [] : await rows(sql`DELETE FROM webhook_deliveries WHERE id IN (SELECT value FROM json_each(${encoded})) AND status IN ('delivered','failed') AND webhook_id IN (SELECT id FROM webhooks WHERE owner_id=${auth.user.id}) RETURNING id`);
+  const deleted = dryRun || !eligible.length ? [] : await rows(sql`DELETE FROM webhook_deliveries WHERE id IN (SELECT value FROM json_each(${encoded})) AND status IN ('delivered','failed') AND webhook_id IN (SELECT id FROM webhooks WHERE owner_id=${auth.user.id}) RETURNING id`);
   return { dryRun, eligible: eligible.map((r) => ({ id: r.id, status: r.status })), payloadBytes: eligible.reduce((n, r) => n + r.payloadBytes, 0), deleted: deleted.map((r) => r.id), note: "Failed terminal deliveries removed here cannot be retried." };
 }
 
 export async function resourceControlsApi(request: Request, auth: RequestAuth, route: string): Promise<Response | null> {
   authorize(auth, "manage");
   const path = route.slice("/operations".length), method = request.method;
-  const query = Object.fromEntries(new URL(request.url).searchParams);
-  const bodyOrQuery = async <T>(schema: z.ZodType<T>) => method === "GET" ? schema.parse(query) : parseJson(request, schema);
+  let cachedQuery: Record<string, string> | undefined;
+  const getQuery = () => (cachedQuery ??= Object.fromEntries(new URL(request.url).searchParams));
+  const bodyOrQuery = async <T>(schema: z.ZodType<T>) => method === "GET" ? schema.parse(getQuery()) : parseJson(request, schema);
   let output: unknown = null;
   if (path === "/search-policy" && (method === "GET" || method === "PUT"))
     output = await indexingPolicy(auth, method === "PUT" ? await parseJson(request, contracts.indexingPolicySchema) : undefined);
@@ -350,7 +364,7 @@ export async function resourceControlsApi(request: Request, auth: RequestAuth, r
   else if (path === "/background" && (method === "GET" || method === "PUT"))
     output = await backgroundPolicy(auth, method === "PUT" ? await parseJson(request, contracts.backgroundPolicySchema) : undefined);
   else if (path === "/failures" && method === "GET")
-    output = await queueFailures(auth, contracts.operationsPageSchema.parse(query).cursor);
+    output = await queueFailures(auth, contracts.operationsPageSchema.parse(getQuery()).cursor);
   else if (path === "/failures/retry" && method === "POST")
     output = await retryFailures(auth, (await parseJson(request, contracts.failureRetrySchema)).ids);
   else if (path === "/maintenance" && method === "GET")
@@ -361,25 +375,25 @@ export async function resourceControlsApi(request: Request, auth: RequestAuth, r
     const v = await parseJson(request, contracts.abandonUploadsSchema);
     output = await abandonUploads(auth, v.ids, v.dryRun);
   } else if (path === "/budgets/history" && method === "GET") {
-    const v = contracts.budgetHistorySchema.parse(query);
+    const v = contracts.budgetHistorySchema.parse(getQuery());
     output = await budgetHistory(auth, v.tokenId, v.days);
   } else if (path === "/budgets/tokens" && method === "GET")
-    output = await budgetTokens(auth, contracts.budgetTokensSchema.parse(query).cursor);
+    output = await budgetTokens(auth, contracts.budgetTokensSchema.parse(getQuery()).cursor);
   else if (path === "/budgets/preflight" && method === "POST")
     output = await budgetPreflight(auth, await parseJson(request, contracts.budgetPreflightSchema));
   else if (path === "/budgets/batch" && method === "PUT")
     output = await batchBudgets(auth, (await parseJson(request, contracts.budgetBatchSchema)).updates);
   else if (path === "/metrics" && method === "GET")
-    output = await operationSeries(auth, contracts.operationMetricsSchema.parse(query));
+    output = await operationSeries(auth, contracts.operationMetricsSchema.parse(getQuery()));
   else if (path === "/retention/references" && (method === "GET" || method === "POST"))
     output = await retentionReferences(auth, await bodyOrQuery(contracts.retentionReferencesSchema));
   else if (path === "/retention/expiring" && method === "GET")
-    output = await retentionExpiring(auth, contracts.retentionExpirySchema.parse(query));
+    output = await retentionExpiring(auth, contracts.retentionExpirySchema.parse(getQuery()));
   else if (path === "/webhooks/cleanup" && method === "POST") {
     const v = await parseJson(request, contracts.webhookCleanupSchema);
     output = await cleanupWebhookHistory(auth, v.ids, v.dryRun);
   } else {
-    const alert = /^\/alerts\/([\w-]{1,128})\/(acknowledge|snooze)$/.exec(path);
+    const alert = ALERT_ROUTE_RE.exec(path);
     if (alert) {
       if (alert[2] === "acknowledge" && method === "DELETE") output = await acknowledgeAlert(auth, alert[1], null);
       else if (alert[2] === "acknowledge" && method === "PUT") output = await acknowledgeAlert(auth, alert[1], (await parseJson(request, contracts.alertAcknowledgementSchema)).note);
@@ -387,7 +401,7 @@ export async function resourceControlsApi(request: Request, auth: RequestAuth, r
     }
   }
   if (output === null) return null;
-  if (!["GET", "HEAD"].includes(method) && !(output && typeof output === "object" && "dryRun" in output && (output as { dryRun?: unknown }).dryRun) && !["/budgets/preflight", "/index", "/uploads", "/retention/references"].includes(path))
+  if (method !== "GET" && method !== "HEAD" && !(output && typeof output === "object" && "dryRun" in output && (output as { dryRun?: unknown }).dryRun) && !NON_AUDIT_PATHS.has(path))
     auditOperation("operations" + path);
   const response = json(output);
   response.headers.set("cache-control", "private, no-store");

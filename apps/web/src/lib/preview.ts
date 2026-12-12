@@ -4,12 +4,14 @@ import type { RequestAuth } from "./authz";
 import { getEntryByPath } from "./fs";
 import { errorResponse } from "./http";
 import { requireStringBindings } from "./bindings";
+const TEXT_PREVIEW_TYPES = new Set(["application/json", "application/xml", "application/x-ndjson"]);
+
 export async function createPreview(auth: RequestAuth, path: string) {
   authorize(auth, "read", path);
   const entry = await getEntryByPath(auth.user.id, path);
   if (!entry?.r2Key) throw errorResponse(404, "File not found");
   let type = entry.contentType?.split(";")[0].toLowerCase() ?? "";
-  if (type.startsWith("text/") || ["application/json", "application/xml", "application/x-ndjson"].includes(type))
+  if (type.startsWith("text/") || TEXT_PREVIEW_TYPES.has(type))
     type = "text/plain";
   if (!previewTypes.has(type))
     throw errorResponse(415, "Preview supports images, PDFs, and text files. Download this file to open it.");

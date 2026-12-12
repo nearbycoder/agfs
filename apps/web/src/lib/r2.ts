@@ -14,13 +14,18 @@ export async function putObject(objectKey: string, body: ReadableStream<Uint8Arr
   return requireResourceBindings("FILES_BUCKET").FILES_BUCKET.put(objectKey, body, { onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType } });
 }
 
-function byteRange(value: string, size: number): { offset: number; length: number } | null | undefined {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(value.trim());
-  if (!m || (!m[1] && !m[2])) return undefined;
+const BYTE_RANGE_RE = /^bytes=(\d*)-(\d*)$/;
+
+function byteRangeFromMatch(m: RegExpExecArray, size: number): { offset: number; length: number } | null {
   if (size === 0) return null;
-  if (!m[1]) { const len = Math.min(size, Number(m[2])); return len > 0 ? { offset: size - len, length: len } : null; }
-  const offset = Number(m[1]), end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
-  return offset >= size || end < offset ? null : { offset, length: end - offset + 1 };
+  if (!m[1]) {
+    const len = Math.min(size, Number(m[2]));
+    return len > 0 ? { offset: size - len, length: len } : null;
+  }
+  const offset = Number(m[1]);
+  if (offset >= size) return null;
+  const end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  return end < offset ? null : { offset, length: end - offset + 1 };
 }
 
 export async function streamObject(objectKey: string, init?: ResponseInit, request?: Request): Promise<Response> {
@@ -33,12 +38,13 @@ export async function streamObject(objectKey: string, init?: ResponseInit, reque
   if (request) headers.set("accept-ranges", "bytes");
   let range: { offset: number; length: number } | undefined, metadata: R2Object | null = null;
   const requested = request?.headers.get("range");
-  if (requested && /^bytes=\d*-\d*$/.test(requested.trim()) && requested.trim() !== "bytes=-") {
+  const rangeMatch = requested ? BYTE_RANGE_RE.exec(requested.trim()) : null;
+  if (rangeMatch && (rangeMatch[1] || rangeMatch[2])) {
     metadata = await FILES_BUCKET.head(objectKey);
     if (!metadata) return new Response("Not found", { status: 404, headers });
     const ifRange = request?.headers.get("if-range");
     if (!ifRange || ifRange === `"${metadata.etag}"`) {
-      const parsed = byteRange(requested, metadata.size);
+      const parsed = byteRangeFromMatch(rangeMatch, metadata.size);
       if (parsed === null) { headers.set("content-range", `bytes */${metadata.size}`); return new Response(null, { status: 416, headers }); }
       range = parsed;
     }

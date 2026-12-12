@@ -39,3 +39,9 @@ it.each([3, 100])("rejects oversized streams with bounded draining (%i chunks)",
   await expect(parseJson(req, z.unknown())).rejects.toMatchObject({ status: 413 });
   expect(emitted).toBe(count === 3 ? 3 : 9); expect(cancelled).toBe(count !== 3);
 });
+it("reuses parsed JSON across repeated schema checks for the same request", async () => {
+  const req = new Request("https://agfs.dev", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: "/hello.txt" }) });
+  await expect(parseJson(req, z.unknown())).resolves.toEqual({ path: "/hello.txt" });
+  await expect(parseJson(req, z.object({ path: z.string() }))).resolves.toEqual({ path: "/hello.txt" });
+  await expect(parseJson(req, z.object({ count: z.number() }))).rejects.toThrow();
+});

@@ -7,8 +7,24 @@ import { storageUsageSql } from "./sql-helpers";
 
 export type AccountUser = Pick<SessionUser, "id" | "email">;
 
+let cachedPaidEmailsRaw: string | undefined;
+let cachedPaidEmails: ReturnType<typeof parsePaidPlanEmails> | null = null;
+
+function getPaidPlanEmails() {
+  const raw = getBindings().PAID_PLAN_EMAILS;
+  if (raw !== cachedPaidEmailsRaw || cachedPaidEmails === null) {
+    cachedPaidEmailsRaw = raw;
+    cachedPaidEmails = parsePaidPlanEmails(raw);
+  }
+  return cachedPaidEmails;
+}
+
+export async function getStoragePlanLimitForUser(user: AccountUser): Promise<number> {
+  return (await storagePlan(user)).storageLimitBytes;
+}
+
 async function storagePlan(user: AccountUser) {
-  const plan = resolveStoragePlanForEmail(user.email, parsePaidPlanEmails(getBindings().PAID_PLAN_EMAILS));
+  const plan = resolveStoragePlanForEmail(user.email, getPaidPlanEmails());
   if (!user.id.startsWith("ws_")) return plan;
   const workspace = await (await import("./platform-db")).first(sql`SELECT storage_limit FROM workspaces WHERE id=${user.id}`);
   return { ...plan, storageLimitBytes: Math.min(plan.storageLimitBytes, workspace?.storage_limit ?? 0) };

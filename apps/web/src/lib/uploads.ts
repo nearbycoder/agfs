@@ -6,7 +6,7 @@ import { db } from "./db";
 import { commitUpload, createUploadIntent } from "./fs";
 import { errorResponse, readUploadPart } from "./http";
 import { reconcileDirectUpload } from "./resource-controls";
-import { authorize } from "./sql-helpers";
+import { authorize, bytesToHex } from "./sql-helpers";
 
 export const PART_SIZE = 8 * 1024 * 1024;
 export const MAX_UPLOAD_SIZE = 20_000_000_000;
@@ -36,7 +36,7 @@ export async function startMultipart(auth: RequestAuth, input: { path: string; c
     sql`${uploads.expectedEtag} IS ${input.ifMatch ?? null}`, sql`${uploads.status} in ('pending','completing')`,
     sql`${uploads.expiresAt}>${Date.now()}`, sql`${uploads.multipartId} is not null`,
   )).limit(1);
-  if (previous) return multipartStatus(auth, previous.id);
+  if (previous) return multipartStatus(auth, previous.id, previous);
   const intent = await createUploadIntent(auth.user, { ...input, resumable: true });
   const multipart = await requireResourceBindings("FILES_BUCKET").FILES_BUCKET.createMultipartUpload(intent.objectKey, { httpMetadata: { contentType: input.contentType } });
   try { await db.update(uploads).set({ multipartId: multipart.uploadId, fingerprint: input.fingerprint }).where(eq(uploads.id, intent.uploadId)); }
@@ -44,8 +44,9 @@ export async function startMultipart(auth: RequestAuth, input: { path: string; c
   return multipartStatus(auth, intent.uploadId);
 }
 
-export async function multipartStatus(auth: RequestAuth, id: string) {
-  const row = await authorizeUpload(auth, id);
+export async function multipartStatus(auth: RequestAuth, id: string, preloaded?: typeof uploads.$inferSelect) {
+  const row = preloaded ?? (await authorizeUpload(auth, id));
+  if (preloaded) authorize(auth, "write", row.path);
   active(row);
   const parts = await db.select().from(uploadParts).where(eq(uploadParts.uploadId, id)).orderBy(asc(uploadParts.partNumber));
   return { uploadId: id, path: row.path, size: row.size, partSize: PART_SIZE, status: row.status, expiresAt: row.expiresAt.toISOString(), parts };
@@ -60,15 +61,19 @@ export async function putPart(auth: RequestAuth, id: string, partNumber: number,
   const expected = Math.min(PART_SIZE, row.size - (partNumber - 1) * PART_SIZE);
   if (Number(request.headers.get("content-length")) !== expected) throw errorResponse(400, "Part length does not match upload");
   const bytes = await readUploadPart(request, expected);
-  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
-  const part = await requireResourceBindings("FILES_BUCKET").FILES_BUCKET.resumeMultipartUpload(row.objectKey, row.multipartId!).uploadPart(partNumber, bytes);
+  const [digestBuf, part] = await Promise.all([
+    crypto.subtle.digest("SHA-256", bytes),
+    requireResourceBindings("FILES_BUCKET").FILES_BUCKET.resumeMultipartUpload(row.objectKey, row.multipartId!).uploadPart(partNumber, bytes),
+  ]);
+  const digest = bytesToHex(new Uint8Array(digestBuf));
   await db.insert(uploadParts).values({ uploadId: id, partNumber, etag: part.etag, size: expected, digest })
     .onConflictDoUpdate({ target: [uploadParts.uploadId, uploadParts.partNumber], set: { etag: part.etag, size: expected, digest } });
   return { ...part, digest };
 }
 
-export async function completeMultipart(auth: RequestAuth, id: string) {
-  const row = await authorizeUpload(auth, id);
+export async function completeMultipart(auth: RequestAuth, id: string, preloaded?: typeof uploads.$inferSelect) {
+  const row = preloaded ?? (await authorizeUpload(auth, id));
+  if (preloaded) authorize(auth, "write", row.path);
   if (row.status === "committed") return { ok: true };
   active(row);
   const parts = await db.select().from(uploadParts).where(eq(uploadParts.uploadId, id)).orderBy(asc(uploadParts.partNumber));
@@ -82,7 +87,7 @@ export async function completeMultipart(auth: RequestAuth, id: string) {
   const { FILES_BUCKET } = requireResourceBindings("FILES_BUCKET");
   try {
     const object = (await FILES_BUCKET.head(row.objectKey)) ?? (await FILES_BUCKET.resumeMultipartUpload(row.objectKey, row.multipartId!).complete(parts));
-    return { entry: await commitUpload(auth.user, id, object.etag ?? "uploaded") };
+    return { entry: await commitUpload(auth.user, id, object.etag ?? "uploaded", { ...row, status: "completing" }) };
   } finally { await reconcileDirectUpload(id, row.objectKey); }
 }
 

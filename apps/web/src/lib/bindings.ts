@@ -22,13 +22,23 @@ type StringBindingKey = Exclude<keyof AppBindings, ResourceBindingKey>;
 export const getBindings = (): Partial<AppBindings> => env as Partial<AppBindings>;
 
 export function requireStringBindings<const Keys extends readonly StringBindingKey[]>(...keys: Keys): Pick<AppBindings, Keys[number]> {
-  const b = getBindings(), missing = keys.filter((k) => typeof b[k] !== "string" || !b[k]);
-  if (missing.length) throw new Error(`Missing Cloudflare binding(s): ${missing.join(", ")}. For local dev, create apps/web/.dev.vars with these values.`);
+  const b = getBindings();
+  let missing: string[] | undefined;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (typeof b[k] !== "string" || !b[k]) (missing ??= []).push(k);
+  }
+  if (missing) throw new Error(`Missing Cloudflare binding(s): ${missing.join(", ")}. For local dev, create apps/web/.dev.vars with these values.`);
   return b as Pick<AppBindings, Keys[number]>;
 }
 
 export function requireResourceBindings<const Keys extends readonly ResourceBindingKey[]>(...keys: Keys): Pick<AppBindings, Keys[number]> {
-  const b = getBindings(), missing = keys.filter((k) => !b[k]);
-  if (missing.length) throw new Error(`Missing Cloudflare resource binding(s): ${missing.join(", ")}.`);
+  const b = getBindings();
+  let missing: string[] | undefined;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (!b[k]) (missing ??= []).push(k);
+  }
+  if (missing) throw new Error(`Missing Cloudflare resource binding(s): ${missing.join(", ")}.`);
   return b as Pick<AppBindings, Keys[number]>;
 }

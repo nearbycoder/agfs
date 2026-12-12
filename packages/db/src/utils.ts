@@ -21,13 +21,51 @@ export const createUserCode = (): string => randomBytes(4).toString("hex").toUpp
 export const toIsoString = (value: number | Date | null | undefined): string | null => value == null ? null : new Date(value).toISOString();
 export const buildObjectKey = (ownerId: string, entryId: string, versionId: string): string => `u/${ownerId}/f/${entryId}/${versionId}`;
 
+const UNSUPPORTED_PATH_CHAR = /[\\\u0000-\u001F\u007F]/;
+
 export function normalizeAgfsPath(input: string): string {
   if (!input) throw new InputError("Path is required");
-  const pieces = `/${input}`.replace(/\/+/g, "/").split("/").map((p) => p.trim()).filter(Boolean);
-  if (pieces.some((p) => p === "." || p === "..")) throw new InputError("Relative path segments are not allowed");
-  if (pieces.some((p) => /[\\\u0000-\u001F\u007F]/.test(p))) throw new InputError("Path contains unsupported characters");
-  const result = `/${pieces.join("/")}`;
-  return result === "//" ? "/" : result;
+  if (input === "/") return "/";
+  const len = input.length;
+  if (input.charCodeAt(0) === 47 && input.charCodeAt(len - 1) !== 47) {
+    let fast = true;
+    let segStart = 1;
+    for (let i = 1; i <= len; i++) {
+      const code = i < len ? input.charCodeAt(i) : 47;
+      if (code === 47) {
+        const segLen = i - segStart;
+        if (segLen === 0) { fast = false; break; }
+        const first = input.charCodeAt(segStart);
+        const last = input.charCodeAt(i - 1);
+        if (first <= 32 || last <= 32 || first > 126 || last > 126 || (first === 46 && (segLen === 1 || (segLen === 2 && input.charCodeAt(segStart + 1) === 46)))) {
+          fast = false; break;
+        }
+        segStart = i + 1;
+      } else if (code < 32 || code === 92 || code === 127) {
+        fast = false; break;
+      }
+    }
+    if (fast) return input;
+  }
+  const pieces: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= len; i++) {
+    if (i === len || input.charCodeAt(i) === 47) {
+      if (i > start) {
+        const segment = input.slice(start, i).trim();
+        if (segment) pieces.push(segment);
+      }
+      start = i + 1;
+    }
+  }
+  for (let i = 0; i < pieces.length; i++) {
+    const p = pieces[i];
+    if (p === "." || p === "..") throw new InputError("Relative path segments are not allowed");
+  }
+  for (let i = 0; i < pieces.length; i++) {
+    if (UNSUPPORTED_PATH_CHAR.test(pieces[i])) throw new InputError("Path contains unsupported characters");
+  }
+  return pieces.length ? `/${pieces.join("/")}` : "/";
 }
 
 export function getParentPath(path: string): string | null {
@@ -39,7 +77,7 @@ export function getParentPath(path: string): string | null {
 
 export function getBaseName(path: string): string {
   const normalized = normalizeAgfsPath(path);
-  return normalized === "/" ? "/" : normalized.split("/").filter(Boolean).at(-1) ?? "/";
+  return normalized === "/" ? "/" : normalized.slice(normalized.lastIndexOf("/") + 1);
 }
 
 export function parseTtl(input: string, { maxDays = 7 }: { maxDays?: number } = {}): number {

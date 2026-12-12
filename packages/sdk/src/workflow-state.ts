@@ -1,8 +1,11 @@
 import type { AgfsClient } from "./index.js";
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-export const utf8 = (bytes: Uint8Array, ignoreBOM = true) => new TextDecoder("utf-8", { fatal: true, ignoreBOM }).decode(bytes);
-export const isResourceId = (v: unknown): v is string => typeof v === "string" && v.length <= 256 && /^[\w-]+$/.test(v);
+const decoderIgnoreBom = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const decoderKeepBom = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+const RESOURCE_ID_RE = /^[\w-]+$/;
+export const utf8 = (bytes: Uint8Array, ignoreBOM = true) => (ignoreBOM ? decoderIgnoreBom : decoderKeepBom).decode(bytes);
+export const isResourceId = (v: unknown): v is string => typeof v === "string" && v.length <= 256 && RESOURCE_ID_RE.test(v);
 
 export function validateOrigin(input: string, message: string, Err: ErrorConstructor = Error, strict = false): string {
   const u = new URL(input);

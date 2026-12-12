@@ -30,12 +30,14 @@ export async function* walk(client: AgfsClient, root = "/", options: WalkOptions
   }
 }
 
+const textEncoder = new TextEncoder();
+
 export async function captureInventory(client: AgfsClient, root: string, options: WalkOptions = {}): Promise<Inventory> {
   remotePath(root);
-  const identity = await clientIdentity(client), entries: Entry[] = [], encoder = new TextEncoder();
-  let metadataBytes = encoder.encode(JSON.stringify({ version: 1, identity, root, entries: [] })).length;
+  const identity = await clientIdentity(client), entries: Entry[] = [];
+  let metadataBytes = textEncoder.encode(JSON.stringify({ version: 1, identity, root, entries: [] })).length;
   for await (const entry of walk(client, root, options)) {
-    if ((metadataBytes += encoder.encode(JSON.stringify(entry)).length + 1) > 8 * 1024 * 1024) throw new ResourceLimitError("Inventory metadata exceeds 8 MiB");
+    if ((metadataBytes += textEncoder.encode(JSON.stringify(entry)).length + 1) > 8 * 1024 * 1024) throw new ResourceLimitError("Inventory metadata exceeds 8 MiB");
     entries.push(entry);
   }
   entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
@@ -60,8 +62,20 @@ export function validateInventory(value: unknown): Inventory {
 export function compareInventories(before: Inventory, after: Inventory): InventoryDifference[] {
   before = validateInventory(before); after = validateInventory(after);
   if (!sameIdentity(before.identity, after.identity) || before.root !== after.root) throw new TypeError("Inventories belong to different scopes");
-  const a = new Map(before.entries.map(e => [e.path, e])), b = new Map(after.entries.map(e => [e.path, e]));
-  return [...new Set([...a.keys(), ...b.keys()])].sort().map(path => {
+  const a = new Map<string, Entry>(), b = new Map<string, Entry>();
+  const allPaths: string[] = [];
+  for (let i = 0; i < before.entries.length; i++) {
+    const e = before.entries[i];
+    a.set(e.path, e);
+    allPaths.push(e.path);
+  }
+  for (let i = 0; i < after.entries.length; i++) {
+    const e = after.entries[i];
+    b.set(e.path, e);
+    if (!a.has(e.path)) allPaths.push(e.path);
+  }
+  allPaths.sort();
+  return allPaths.map(path => {
     const x = a.get(path), y = b.get(path);
     const status = !x ? "added" : !y ? "removed" : x.kind !== y.kind || x.etag !== y.etag || x.size !== y.size || x.contentType !== y.contentType ? "changed" : "unchanged";
     return { path, status, ...(x ? { before: x } : {}), ...(y ? { after: y } : {}) };

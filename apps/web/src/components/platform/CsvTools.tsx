@@ -74,6 +74,8 @@ export function CsvInspector() {
   const searchRows = useMemo(() => prepareCsvSearch(dataRows, header ? 2 : 1), [dataRows, header]);
   const filtered = useMemo(() => filterCsvRows(searchRows, deferredQuery, column), [searchRows, deferredQuery, column]);
   const exportRows = useMemo(() => filtered.map((row) => row.cells), [filtered]);
+  const columnOptions = useMemo(() => [[-1, "All columns"] as const, ...headers.map((h, i) => [i, h] as const)], [headers]);
+  const tableHeaders = useMemo(() => ["Row", ...headers], [headers]);
   const { pages, current, slice } = slicePage(filtered, page, 50);
   return (
     <ToolSection label="CSV inspector" hint="Read UTF-8 CSV up to 256 KiB, 5,000 rows and 200 columns. Quoted fields and multiline cells are supported. Filtering never changes the source file.">
@@ -95,13 +97,13 @@ export function CsvInspector() {
           <CheckField label="First row contains headers" checked={header} onChange={(v) => { setHeader(v); setPage(0); }} />
           <div className="flex flex-wrap gap-3">
             <Field label="Filter CSV rows" value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} />
-            <SelectField label="Filter column" value={column} onChange={(v) => { setColumn(Number(v)); setPage(0); }} options={[[-1, "All columns"], ...headers.map((h, i) => [i, h] as const)]} />
+            <SelectField label="Filter column" value={column} onChange={(v) => { setColumn(Number(v)); setPage(0); }} options={columnOptions} />
           </div>
           <p role="status" className="text-sm">{query !== deferredQuery ? "Filtering… · " : ""}{filtered.length} matching rows · {width} columns · Page {current + 1} of {pages}</p>
           {irregular ? <p className="text-sm">Rows have different column counts. Missing cells are shown empty.</p> : null}
           <CsvDownload rows={exportRows} page={current} headers={headers} hasHeader={header} />
           <CsvProfile rows={dataRows} headers={headers} />
-          <DataTable label="CSV preview" scroll="max-h-96" headers={["Row", ...headers]}>
+          <DataTable label="CSV preview" scroll="max-h-96" headers={tableHeaders}>
             {slice.map((r) => (
               <TableRow className="border-t" key={r.index}>
                 <TableHead scope="row">{r.index}</TableHead>

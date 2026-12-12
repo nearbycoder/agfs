@@ -10,9 +10,12 @@ function assertNoAncestorCollision(allPaths: Iterable<string>, fileSet: Set<stri
   for (const name of allPaths) for (let s = name.lastIndexOf("/"); s > 0; s = name.lastIndexOf("/", s - 1))
     if (fileSet.has(name.slice(0, s))) throw new TypeError(msg);
 }
+const UNSAFE_SEG_RE = /[\\\x00-\x1f]/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
 function relative(root: string, remote: string): string {
   const value = remote.slice(root === "/" ? 1 : root.length + 1);
-  if (!value || value.split("/").some(p => !p || p === "." || p === ".." || p.startsWith(".agfs-") || /[\\\x00-\x1f]/.test(p)))
+  if (!value || value.split("/").some(p => !p || p === "." || p === ".." || p.startsWith(".agfs-") || UNSAFE_SEG_RE.test(p)))
     throw new TypeError("Unsafe or reserved automation path");
   return value;
 }
@@ -25,7 +28,7 @@ async function checkpoint(filename: string, expected: Omit<JobCheckpoint, "compl
       !value.completed || typeof value.completed !== "object" || Array.isArray(value.completed) || Object.keys(value.completed).length > 10000)
     throw new TypeError("Checkpoint belongs to another manifest, account, workspace, or origin");
   for (const c of Object.values(value.completed))
-    if (!c || !/^[a-f0-9]{64}$/.test(c.hash) || !Number.isSafeInteger(c.size) || c.size < 0 || typeof c.etag !== "string" || !c.etag)
+    if (!c || !SHA256_HEX_RE.test(c.hash) || !Number.isSafeInteger(c.size) || c.size < 0 || typeof c.etag !== "string" || !c.etag)
       throw new TypeError("Invalid completed transfer checkpoint");
   return value;
 }
@@ -35,9 +38,20 @@ export async function exportInventory(client: AgfsClient, input: Inventory, dest
   const manifest = validateInventory(input), root = localPath(destination), identity = await clientIdentity(client);
   if (!sameIdentity(identity, manifest.identity)) throw new TypeError("Inventory belongs to another account, workspace, or origin");
   const maxBytes = parseMaxBytes(options.maxBytes), concurrency = integer(options.concurrency ?? 8, "concurrency", 1, 16);
-  const files = manifest.entries.filter(e => e.kind === "file"), paths = new Set<string>(); let total = 0;
-  for (const e of manifest.entries) { paths.add(relative(manifest.root, e.path)); if (e.kind === "file") total += e.size!; }
-  assertNoAncestorCollision(paths, new Set(files.map(e => relative(manifest.root, e.path))), "Inventory has a file-directory collision");
+  const files: Inventory["entries"] = [], paths = new Set<string>(), fileRelPaths = new Set<string>();
+  const relByPath = new Map<string, string>();
+  let total = 0;
+  for (const e of manifest.entries) {
+    const rel = relative(manifest.root, e.path);
+    paths.add(rel);
+    if (e.kind === "file") {
+      files.push(e);
+      fileRelPaths.add(rel);
+      relByPath.set(e.path, rel);
+      total += e.size!;
+    }
+  }
+  assertNoAncestorCollision(paths, fileRelPaths, "Inventory has a file-directory collision");
   if (!Number.isSafeInteger(total) || total > maxBytes) throw new ResourceLimitError("Export exceeds maxBytes");
   const stateFile = path.join(root, ".agfs-export.json");
   return withJobLock(path.join(root, ".agfs-export.lock"), async () => {
@@ -60,7 +74,7 @@ export async function exportInventory(client: AgfsClient, input: Inventory, dest
               const idx = nextIndex++; if (idx >= files.length) return null;
               const entry = files[idx];
               client.signal?.throwIfAborted();
-              const target = path.join(root, relative(manifest.root, entry.path));
+              const target = path.join(root, relByPath.get(entry.path)!);
               const done = Object.hasOwn(state.completed, entry.path) ? state.completed[entry.path] : undefined;
               if (done) {
                 const existing = await hashLocal(target, maxBytes, client.signal);

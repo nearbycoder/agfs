@@ -1,4 +1,5 @@
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 /** Shared browser/CLI transfer loop. Re-read and hash every part before trusting a resumable part. */
 export async function uploadResumable(input: {
@@ -19,7 +20,7 @@ export async function uploadResumable(input: {
       uploadId: string; headers?: Record<string, string>;
     };
     const token = intent.headers?.["X-AGFS-Upload-Token"] ?? intent.headers?.["x-agfs-upload-token"];
-    if (!/^[a-zA-Z0-9_-]+$/.test(intent.uploadId) || !token) throw new Error("Invalid upload response");
+    if (!UPLOAD_ID_RE.test(intent.uploadId) || !token) throw new Error("Invalid upload response");
     const upload = await input.request(`/api/v1/fs/uploads/${intent.uploadId}/blob`, {
       method: "PUT", headers: { "content-type": input.contentType, "x-agfs-upload-token": token, "content-length": "0" }, body: new Uint8Array(0),
     });
@@ -31,7 +32,7 @@ export async function uploadResumable(input: {
   const state = (await json("/api/v1/fs/resumable", {
     path: input.path, contentType: input.contentType, size: input.size, fingerprint: input.fingerprint, ifMatch: input.ifMatch,
   })) as { uploadId: string; partSize: number; status: string; parts: { partNumber: number; digest: string }[] };
-  if (state.partSize !== 8 * 1024 * 1024 || !/^[a-zA-Z0-9_-]+$/.test(state.uploadId)) throw new Error("Invalid upload response");
+  if (state.partSize !== 8 * 1024 * 1024 || !UPLOAD_ID_RE.test(state.uploadId)) throw new Error("Invalid upload response");
   if (state.status !== "completing") {
     const existing = new Map(state.parts.map((p) => [p.partNumber, p.digest]));
     const totalParts = Math.ceil(input.size / state.partSize);
@@ -45,10 +46,15 @@ export async function uploadResumable(input: {
           const start = (partNumber - 1) * state.partSize, end = Math.min(input.size, start + state.partSize);
           const bytes = await input.read(start, end);
           if (bytes.byteLength !== end - start) throw new Error("Local file changed during upload");
-          const hashBytes = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-          let digest = "";
-          for (let i = 0; i < hashBytes.length; i++) digest += HEX[hashBytes[i]];
-          if (existing.get(partNumber) !== digest) {
+          const expectedDigest = existing.get(partNumber);
+          let needsUpload = expectedDigest === undefined;
+          if (!needsUpload) {
+            const hashBytes = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+            let digest = "";
+            for (let i = 0; i < hashBytes.length; i++) digest += HEX[hashBytes[i]];
+            needsUpload = expectedDigest !== digest;
+          }
+          if (needsUpload) {
             for (let attempt = 0; ; attempt++) {
               try {
                 const res = await input.request(`/api/v1/fs/resumable/${state.uploadId}/parts/${partNumber}`, {

@@ -46,6 +46,18 @@ const batchRenameSchema = z.object({
   })).min(1).max(50),
 });
 
+const nameObjSchema = z.object({ name: nameSchema });
+const entryIdObjSchema = z.object({ entryId: z.string().min(1).max(128) });
+const pathObjSchema = z.object({ path: pathSchema });
+const savedSearchCreateSchema = z.object({ name: nameSchema, filters: savedFilters });
+const templateCreateSchema = z.object(templateFields);
+const templatePatchSchema = z.object({ ...templateFields, revision: z.number().int().positive() });
+const fileNotePutSchema = z.object({ path: pathSchema, entryId: z.string().min(1).max(128), body: z.string().max(4000), revision: z.number().int().min(0) });
+const recentDeleteSchema = z.union([entryIdObjSchema, z.object({ clear: z.literal(true) })]);
+const COLLECTIONS_RE = /^\/collections(?:\/([\w-]+)(?:\/(items))?)?$/;
+const SAVED_SEARCHES_RE = /^\/saved-searches(?:\/([\w-]+))?$/;
+const TEMPLATES_RE = /^\/templates(?:\/([\w-]+))?$/;
+
 function requireSession(auth: RequestAuth, label: string) {
   if (auth.authSource !== "session") throw errorResponse(403, label);
   authorize(auth, "read");
@@ -66,7 +78,7 @@ export async function recordRecentFile(auth: RequestAuth, entryId: string) {
 }
 
 export async function collectionsApi(request: Request, auth: RequestAuth, path: string): Promise<Response | null> {
-  const match = /^\/collections(?:\/([\w-]+)(?:\/(items))?)?$/.exec(path);
+  const match = COLLECTIONS_RE.exec(path);
   if (!match) return null;
   const { owner, actor } = requireSession(auth, "Collections are personal browser preferences");
   const [, id, items] = match;
@@ -74,7 +86,7 @@ export async function collectionsApi(request: Request, auth: RequestAuth, path: 
     if (request.method === "GET")
       return json({ collections: await rows(sql`SELECT c.id,c.name,c.created_at AS createdAt,(SELECT count(*) FROM collection_entries i WHERE i.collection_id=c.id) AS count FROM collections c WHERE c.owner_id=${owner} AND c.actor_id=${actor} ORDER BY c.name LIMIT 50`) });
     if (request.method === "POST") {
-      const input = await parseJson(request, z.object({ name: nameSchema }));
+      const input = await parseJson(request, nameObjSchema);
       const result = await rows(sql`INSERT INTO collections SELECT ${createAgfsId("collection")},${owner},${actor},${input.name},${Date.now()} WHERE (SELECT count(*) FROM collections WHERE owner_id=${owner} AND actor_id=${actor})<50 AND NOT EXISTS(SELECT 1 FROM collections WHERE owner_id=${owner} AND actor_id=${actor} AND name=${input.name}) RETURNING id`);
       if (!result.length) throw errorResponse(409, "Use a unique name and keep at most 50 collections");
       return json(result[0], { status: 201 });
@@ -86,24 +98,28 @@ export async function collectionsApi(request: Request, auth: RequestAuth, path: 
     if (!result.length) throw errorResponse(404, "Collection not found");
     return json({ items: result.filter((r) => r.id !== null) });
   }
+  if (!items && request.method === "DELETE") {
+    const deleted = await rows(sql`DELETE FROM collections WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor} RETURNING id`);
+    if (!deleted.length) throw errorResponse(404, "Collection not found");
+    return json({ ok: true });
+  }
   if (!(await first(sql`SELECT id FROM collections WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor}`)))
     throw errorResponse(404, "Collection not found");
   if (!items) {
-    if (request.method === "DELETE") { await rows(sql`DELETE FROM collections WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor}`); return json({ ok: true }); }
     if (request.method === "PATCH") {
-      const input = await parseJson(request, z.object({ name: nameSchema }));
+      const input = await parseJson(request, nameObjSchema);
       const result = await rows(sql`UPDATE collections SET name=${input.name} WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor} AND NOT EXISTS(SELECT 1 FROM collections WHERE owner_id=${owner} AND actor_id=${actor} AND name=${input.name} AND id!=${id}) RETURNING id`);
       if (!result.length) throw errorResponse(409, "Collection name already exists");
       return json({ ok: true });
     }
   } else {
     if (request.method === "DELETE") {
-      const input = await parseJson(request, z.object({ entryId: z.string().min(1).max(128) }));
+      const input = await parseJson(request, entryIdObjSchema);
       await rows(sql`DELETE FROM collection_entries WHERE collection_id=${id} AND entry_id=${input.entryId}`);
       return json({ ok: true });
     }
     if (request.method === "PUT") {
-      const input = await parseJson(request, z.object({ path: pathSchema }));
+      const input = await parseJson(request, pathObjSchema);
       const entry = await first(sql`SELECT id FROM entries WHERE owner_id=${owner} AND path=${input.path}`);
       if (!entry) throw errorResponse(404, "File or folder not found");
       const result = await rows(sql`INSERT INTO collection_entries SELECT ${id},${entry.id} WHERE (SELECT count(*) FROM collection_entries WHERE collection_id=${id})<200 ON CONFLICT(collection_id,entry_id) DO UPDATE SET entry_id=excluded.entry_id RETURNING entry_id`);
@@ -116,24 +132,28 @@ export async function collectionsApi(request: Request, auth: RequestAuth, path: 
 }
 
 export async function savedSearchesApi(request: Request, auth: RequestAuth, path: string): Promise<Response | null> {
-  const match = /^\/saved-searches(?:\/([\w-]+))?$/.exec(path);
+  const match = SAVED_SEARCHES_RE.exec(path);
   if (!match) return null;
   const { owner, actor } = requireSession(auth, "Saved searches are personal browser preferences");
   const id = match[1];
   if (!id && request.method === "GET")
     return json({ searches: (await rows(sql`SELECT id,name,filters,created_at AS createdAt FROM saved_searches WHERE owner_id=${owner} AND actor_id=${actor} ORDER BY name LIMIT 100`)).map((r) => ({ ...r, filters: JSON.parse(r.filters) })) });
   if (!id && request.method === "POST") {
-    const input = await parseJson(request, z.object({ name: nameSchema, filters: savedFilters }));
+    const input = await parseJson(request, savedSearchCreateSchema);
     const result = await rows(sql`INSERT INTO saved_searches SELECT ${createAgfsId("search")},${owner},${actor},${input.name},${JSON.stringify(input.filters)},${Date.now()} WHERE (SELECT count(*) FROM saved_searches WHERE owner_id=${owner} AND actor_id=${actor})<100 AND NOT EXISTS(SELECT 1 FROM saved_searches WHERE owner_id=${owner} AND actor_id=${actor} AND name=${input.name}) RETURNING id`);
     if (!result.length) throw errorResponse(409, "Use a unique name and keep at most 100 saved searches");
     return json(result[0], { status: 201 });
   }
   if (id) {
+    if (request.method === "DELETE") {
+      const deleted = await rows(sql`DELETE FROM saved_searches WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor} RETURNING id`);
+      if (!deleted.length) throw errorResponse(404, "Saved search not found");
+      return json({ ok: true });
+    }
     if (!(await first(sql`SELECT id FROM saved_searches WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor}`)))
       throw errorResponse(404, "Saved search not found");
-    if (request.method === "DELETE") { await rows(sql`DELETE FROM saved_searches WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor}`); return json({ ok: true }); }
     if (request.method === "PATCH") {
-      const input = await parseJson(request, z.object({ name: nameSchema }));
+      const input = await parseJson(request, nameObjSchema);
       const result = await rows(sql`UPDATE saved_searches SET name=${input.name} WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor} AND NOT EXISTS(SELECT 1 FROM saved_searches WHERE owner_id=${owner} AND actor_id=${actor} AND name=${input.name} AND id!=${id}) RETURNING id`);
       if (!result.length) throw errorResponse(409, "A saved search already uses that name");
       return json({ ok: true });
@@ -143,7 +163,7 @@ export async function savedSearchesApi(request: Request, auth: RequestAuth, path
 }
 
 export async function templatesApi(request: Request, auth: RequestAuth, path: string): Promise<Response | null> {
-  const match = /^\/templates(?:\/([\w-]+))?$/.exec(path);
+  const match = TEMPLATES_RE.exec(path);
   if (!match) return null;
   const { owner, actor } = requireSession(auth, "Templates are personal browser preferences");
   const id = match[1];
@@ -151,18 +171,22 @@ export async function templatesApi(request: Request, auth: RequestAuth, path: st
     if (request.method === "GET")
       return json({ templates: await rows(sql`SELECT id,name,body,content_type AS contentType,revision,updated_at AS updatedAt FROM file_templates WHERE owner_id=${owner} AND actor_id=${actor} ORDER BY name LIMIT 50`) });
     if (request.method === "POST") {
-      const input = await parseJson(request, z.object(templateFields));
+      const input = await parseJson(request, templateCreateSchema);
       const result = await rows(sql`INSERT INTO file_templates SELECT ${createAgfsId("template")},${owner},${actor},${input.name},${input.body},${input.contentType},1,${Date.now()} WHERE (SELECT count(*) FROM file_templates WHERE owner_id=${owner} AND actor_id=${actor})<50 AND NOT EXISTS(SELECT 1 FROM file_templates WHERE owner_id=${owner} AND actor_id=${actor} AND name=${input.name}) RETURNING id,revision`);
       if (!result.length) throw errorResponse(409, "Use a unique name and keep at most 50 templates");
       return json(result[0], { status: 201 });
     }
     return null;
   }
+  if (request.method === "DELETE") {
+    const deleted = await rows(sql`DELETE FROM file_templates WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor} RETURNING id`);
+    if (!deleted.length) throw errorResponse(404, "Template not found");
+    return json({ ok: true });
+  }
   if (!(await first(sql`SELECT id FROM file_templates WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor}`)))
     throw errorResponse(404, "Template not found");
-  if (request.method === "DELETE") { await rows(sql`DELETE FROM file_templates WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor}`); return json({ ok: true }); }
   if (request.method === "PATCH") {
-    const input = await parseJson(request, z.object({ ...templateFields, revision: z.number().int().positive() }));
+    const input = await parseJson(request, templatePatchSchema);
     const result = await rows(sql`UPDATE file_templates SET name=${input.name},body=${input.body},content_type=${input.contentType},revision=revision+1,updated_at=${Date.now()} WHERE id=${id} AND owner_id=${owner} AND actor_id=${actor} AND revision=${input.revision} AND NOT EXISTS(SELECT 1 FROM file_templates WHERE owner_id=${owner} AND actor_id=${actor} AND name=${input.name} AND id!=${id}) RETURNING id,revision`);
     if (!result.length) throw errorResponse(409, "Template changed or the name is already used. Reload before saving.");
     return json(result[0]);
@@ -176,7 +200,7 @@ export async function libraryApi(request: Request, auth: RequestAuth, path: stri
   if (request.method === "GET")
     return json({ favorites: await rows(sql`SELECT e.id,e.path,e.kind,e.size,e.updated_at AS updatedAt,f.created_at AS favoritedAt FROM favorites f JOIN entries e ON e.id=f.entry_id AND e.owner_id=f.owner_id WHERE f.owner_id=${owner} AND f.actor_id=${actor} ORDER BY f.created_at DESC,e.path LIMIT 200`) });
   if (request.method === "PUT" || request.method === "DELETE") {
-    const input = await parseJson(request, z.object({ path: pathSchema }));
+    const input = await parseJson(request, pathObjSchema);
     authorize(auth, "read", input.path);
     const entry = await first(sql`SELECT id FROM entries WHERE owner_id=${owner} AND path=${input.path}`);
     if (!entry) throw errorResponse(404, "File or folder not found");
@@ -195,7 +219,7 @@ export async function fileNotesApi(request: Request, auth: RequestAuth, path: st
   if (path !== "/notes") return null;
   const input = request.method === "GET"
     ? { path: pathSchema.parse(new URL(request.url).searchParams.get("path")) }
-    : await parseJson(request, z.object({ path: pathSchema, entryId: z.string().min(1).max(128), body: z.string().max(4000), revision: z.number().int().min(0) }));
+    : await parseJson(request, fileNotePutSchema);
   authorize(auth, request.method === "GET" ? "read" : "write", input.path);
   if (request.method === "GET") {
     const row = await first(sql`SELECT e.id,e.path,n.body,n.revision,n.updated_at AS updatedAt,n.actor_id AS author FROM entries e LEFT JOIN entry_notes n ON n.entry_id=e.id AND n.owner_id=e.owner_id WHERE e.owner_id=${auth.user.id} AND e.path=${input.path}`);
@@ -224,7 +248,7 @@ export async function recentFilesApi(request: Request, auth: RequestAuth, route:
   if (request.method === "GET")
     return json({ recent: await rows(sql`SELECT e.id,e.path,e.size,e.content_type AS contentType,r.opened_at AS openedAt FROM recent_files r JOIN entries e ON e.id=r.entry_id AND e.owner_id=r.owner_id WHERE r.owner_id=${owner} AND r.actor_id=${actor} AND e.kind='file' ORDER BY r.opened_at DESC,e.id LIMIT 100`) });
   if (request.method === "DELETE") {
-    const input = await parseJson(request, z.union([z.object({ entryId: z.string().min(1).max(128) }), z.object({ clear: z.literal(true) })]));
+    const input = await parseJson(request, recentDeleteSchema);
     if ("entryId" in input) await rows(sql`DELETE FROM recent_files WHERE owner_id=${owner} AND actor_id=${actor} AND entry_id=${input.entryId}`);
     else await rows(sql`DELETE FROM recent_files WHERE owner_id=${owner} AND actor_id=${actor}`);
     return json({ ok: true });
@@ -314,7 +338,12 @@ export async function textFilesApi(request: Request, auth: RequestAuth, route: s
   if (!object) throw errorResponse(404, "File contents are unavailable");
   if (object.size > MAX_TEXT_BYTES) { await object.body?.cancel(); throw errorResponse(413, "Text file exceeds 256 KiB"); }
   let text: string;
-  try { text = decodeEditableText(await new Response(object.body).arrayBuffer()); }
+  try {
+    const buf = "arrayBuffer" in object && typeof object.arrayBuffer === "function"
+      ? await object.arrayBuffer()
+      : await new Response(object.body).arrayBuffer();
+    text = decodeEditableText(buf);
+  }
   catch { throw errorResponse(415, "This file is not supported UTF-8 text"); }
   await recordRecentFile(auth, entry.id);
   return json({ path: entry.path, entryId: entry.id, etag: entry.etag, contentType: entry.contentType ?? "text/plain", text, canEdit: canAccess(auth, "write", path) });

@@ -26,7 +26,10 @@ export async function resolveOAuth(request: Request, bearer: string): Promise<Re
   }
   if (typeof claims.agfs_grant !== "string" || typeof claims.sub !== "string") throw errorResponse(401, "Invalid AGFS connection");
   const grant = await oauthGrant(claims.agfs_grant, claims.sub);
-  await rows(sql`UPDATE api_tokens SET last_used_at=${Date.now()} WHERE id=${grant.id} AND (last_used_at IS NULL OR last_used_at<${Date.now() - 60000})`);
+  const nowMs = Date.now();
+  if (grant.last_used_at == null || Number(grant.last_used_at) <= nowMs - 60000) {
+    await rows(sql`UPDATE api_tokens SET last_used_at=${nowMs} WHERE id=${grant.id} AND (last_used_at IS NULL OR last_used_at<=${nowMs - 60000})`);
+  }
   const actor = { id: grant.issued_by, name: grant.name, email: grant.email, image: grant.image };
   const scopes = typeof claims.scope === "string" ? claims.scope.split(" ") : [];
   return {

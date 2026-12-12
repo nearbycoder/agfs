@@ -6,12 +6,14 @@ import type { RequestAuth } from "./authz";
 
 export { scanSecrets, type SecretFinding };
 
+const TEXT_CONTENT_TYPE_RE = /^(text\/|application\/(json|xml|javascript|x-yaml))/;
+const TEXT_EXTENSION_RE = /\.(env|pem|key|txt|json|ya?ml|toml|ini|conf|sh|py|[cm]?js|ts)$/i;
+
 export async function reviewShare(auth: RequestAuth, path: string, approvedEtag?: string) {
   authorize(auth, "share", path);
   const entry = await getEntryByPath(auth.user.id, path);
   if (!entry || entry.kind !== "file" || !entry.r2Key) throw errorResponse(404, "File not found");
-  const isText = /^(text\/|application\/(json|xml|javascript|x-yaml))/.test(entry.contentType ?? "")
-    || /\.(env|pem|key|txt|json|ya?ml|toml|ini|conf|sh|py|[cm]?js|ts)$/i.test(entry.name);
+  const isText = TEXT_CONTENT_TYPE_RE.test(entry.contentType ?? "") || TEXT_EXTENSION_RE.test(entry.name);
   let findings: SecretFinding[] = [];
   if (isText || (entry.size ?? 0) <= 1048576) {
     if ((entry.size ?? 0) > 1048576) throw errorResponse(409, "Text sharing review supports files up to 1 MiB");

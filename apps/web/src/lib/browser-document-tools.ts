@@ -1,25 +1,35 @@
 import { parseExactJson } from "./json-tools";
 import { boundedText, FEATURE_BYTES, featureResult, isObject, reportArray, reportWriter, requireChoice, utf8Bytes, workBudget, type Budget } from "./browser-feature-core";
 
+const WS_CHAR_RE = /\s/;
+const LINE_SEP_RE = /[\u2028\u2029]/;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const INDENTED_CODE_RE = /^( {4}|\t)/;
+const LINK_UNSAFE_CHARS_RE = /[\s<>\\\u0000-\u001f\u007f]/;
+const HTML_ENTITY_RE = /&(?:#\w+|[a-z]+);/i;
+const SCHEME_RE = /^([a-z][a-z0-9+.-]*):/i;
+const TASK_RE = /^ {0,3}(?:[-+*]|\d+[.)])\s+\[([ xX])\]\s+(.*)$/;
+const REVIEW_LINK_KINDS = new Set(["unsafe scheme", "review", "http", "external"]);
+
 export function taskHeading(text: string, tick: Budget): string | null {
   let start = 0, hashes = 0;
   while (start < 3 && text[start] === " ") { tick(); start++; }
   while (text[start] === "#" && hashes < 6) { tick(); start++; hashes++; }
-  if (!hashes || !/\s/.test(text[start] ?? "")) return null;
+  if (!hashes || !WS_CHAR_RE.test(text[start] ?? "")) return null;
   const separator = start;
-  while (start < text.length && /\s/.test(text[start])) { tick(); start++; }
+  while (start < text.length && WS_CHAR_RE.test(text[start])) { tick(); start++; }
   if (start === text.length) {
     start--;
-    while (start > separator && /[\u2028\u2029]/.test(text[start])) { tick(); start--; }
+    while (start > separator && LINE_SEP_RE.test(text[start])) { tick(); start--; }
   }
   if (start <= separator) return null;
   let end = text.length;
-  while (end > start + 1 && /\s/.test(text[end - 1])) { tick(); end--; }
+  while (end > start + 1 && WS_CHAR_RE.test(text[end - 1])) { tick(); end--; }
   while (end > start + 1 && text[end - 1] === "#") { tick(); end--; }
-  while (end > start + 1 && /\s/.test(text[end - 1])) { tick(); end--; }
+  while (end > start + 1 && WS_CHAR_RE.test(text[end - 1])) { tick(); end--; }
   tick(end - start);
   const title = text.slice(start, end);
-  return /[\u2028\u2029]/.test(title) ? null : title;
+  return LINE_SEP_RE.test(title) ? null : title;
 }
 
 function checkDocumentLineCount(source: string) {
@@ -35,14 +45,14 @@ function checkDocumentLineCount(source: string) {
 function documentLines(source: string) {
   let fence = "", width = 0;
   return source.split(/\r\n|\r|\n/).map((text, index) => {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(text);
+    const marker = FENCE_RE.exec(text);
     let content = !fence;
     if (marker) {
       content = false;
       if (!fence) { fence = marker[1][0]; width = marker[1].length; }
       else if (marker[1][0] === fence && marker[1].length >= width && !marker[2].trim()) fence = "";
     }
-    return { text, line: index + 1, content: content && !/^( {4}|\t)/.test(text) };
+    return { text, line: index + 1, content: content && !INDENTED_CODE_RE.test(text) };
   });
 }
 
@@ -62,10 +72,10 @@ function withoutCode(text: string) {
 }
 
 export function linkKind(target: string) {
-  if (!target || /[\s<>\\\u0000-\u001f\u007f]/.test(target) || /&(?:#\w+|[a-z]+);/i.test(target)) return "review";
+  if (!target || LINK_UNSAFE_CHARS_RE.test(target) || HTML_ENTITY_RE.test(target)) return "review";
   if (target.startsWith("#")) return "anchor";
   if (target.startsWith("//")) return "external";
-  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(target)?.[1].toLowerCase();
+  const scheme = SCHEME_RE.exec(target)?.[1].toLowerCase();
   if (!scheme) return "relative";
   if (scheme === "https" || scheme === "http") {
     try { return new URL(target).hostname ? scheme : "review"; } catch { return "review"; }
@@ -138,7 +148,7 @@ export function runDocumentTool(id: string, input: string, secondary: string, op
       if (!line.content) continue;
       const title = taskHeading(line.text, tick);
       if (title !== null) heading = title;
-      const task = /^ {0,3}(?:[-+*]|\d+[.)])\s+\[([ xX])\]\s+(.*)$/.exec(line.text);
+      const task = TASK_RE.exec(line.text);
       if (!task) continue;
       const status = task[1] === " " ? "open" : "complete";
       if (options.status !== "all" && options.status !== status) continue;
@@ -172,10 +182,10 @@ export function runDocumentTool(id: string, input: string, secondary: string, op
         if (end < 0) { unsupported++; cursor = targetStart + dest.length; continue; }
         const target = dest.slice(0, end);
         cursor = targetStart + end + 1;
-        if (target.includes("(") || /\s/.test(target) || win.slice(0, close).includes("\\")) { unsupported++; continue; }
+        if (target.includes("(") || WS_CHAR_RE.test(target) || win.slice(0, close).includes("\\")) { unsupported++; continue; }
         if (++seen > 1000) throw new Error("More than 1,000 inline links. Use a smaller document.");
         const item = { line: line.line, kind: text[open - 1] === "!" ? "image" : "link", label: win.slice(0, close), target, classification: linkKind(target) };
-        if (options.filter === "review" && !["unsafe scheme", "review", "http", "external"].includes(item.classification)) continue;
+        if (options.filter === "review" && !REVIEW_LINK_KINDS.has(item.classification)) continue;
         if (links.length) report.raw(",");
         report.json(item); links.push(item);
       }

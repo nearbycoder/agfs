@@ -22,7 +22,8 @@ export async function limitOperation(request: Request, auth: RequestAuth) {
 }
 
 export async function recordMetric(auth: RequestAuth, path: string, status: number, duration: number) {
-  await rows(sql`INSERT INTO operation_metrics(owner_id,minute,route,requests,errors,rejections,duration_ms) VALUES(${auth.user.id},${Math.floor(Date.now() / 60000)},${operationKind(path)},1,${status >= 500 ? 1 : 0},${[403, 409, 429].includes(status) ? 1 : 0},${Math.max(0, Math.round(duration))}) ON CONFLICT(owner_id,minute,route) DO UPDATE SET requests=requests+1,errors=errors+excluded.errors,rejections=rejections+excluded.rejections,duration_ms=duration_ms+excluded.duration_ms`);
+  const rejected = status === 403 || status === 409 || status === 429 ? 1 : 0;
+  await rows(sql`INSERT INTO operation_metrics(owner_id,minute,route,requests,errors,rejections,duration_ms) VALUES(${auth.user.id},${Math.floor(Date.now() / 60000)},${operationKind(path)},1,${status >= 500 ? 1 : 0},${rejected},${Math.max(0, Math.round(duration))}) ON CONFLICT(owner_id,minute,route) DO UPDATE SET requests=requests+1,errors=errors+excluded.errors,rejections=rejections+excluded.rejections,duration_ms=duration_ms+excluded.duration_ms`);
 }
 
 export async function health(auth: RequestAuth) {

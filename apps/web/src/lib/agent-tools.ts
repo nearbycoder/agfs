@@ -109,14 +109,16 @@ export function joinCsv(left: string, right: string, key: string, mode: string, 
   if (ai < 0 || bi < 0) throw new Error("The join key must be a column in both tables.");
   if (mode !== "left" && mode !== "inner") throw new Error("Choose left or inner join.");
   const lookup = new Map<string, string[]>();
-  for (const row of b.slice(1)) {
+  for (let r = 1; r < b.length; r++) {
+    const row = b[r];
     if (!row[bi] || lookup.has(row[bi])) throw new Error("Right-side keys must be nonempty and unique.");
     lookup.set(row[bi], row);
   }
   const extra = b[0].map((_, i) => i).filter((i) => i !== bi), used = new Set(a[0]);
   const names = extra.map((i) => { let n = b[0][i]; while (used.has(n)) n = "right." + n; used.add(n); return n; });
   const rows = [a[0].concat(names)];
-  for (const row of a.slice(1)) {
+  for (let r = 1; r < a.length; r++) {
+    const row = a[r];
     const match = lookup.get(row[ai]);
     if (match || mode === "left") rows.push(row.concat(extra.map((i) => match?.[i] ?? "")));
   }
@@ -155,12 +157,17 @@ export function compilePathGlob(glob: string) {
       if (glob[i + 1] === "/") { tokens.push("**/"); i++; } else tokens.push("**");
     } else tokens.push(glob[i]);
   }
+  let bufA = new Uint8Array(0), bufB = new Uint8Array(0);
   return (path: string) => {
     if (!path.startsWith("/") || path.length > 4096) throw new Error("Use absolute paths up to 4,096 characters and patterns up to 256.");
-    let prior = new Uint8Array(path.length + 1), next = new Uint8Array(path.length + 1);
+    const needed = path.length + 1;
+    if (bufA.length < needed) { bufA = new Uint8Array(needed); bufB = new Uint8Array(needed); }
+    let prior = bufA, next = bufB;
+    prior.fill(0, 0, needed);
     prior[0] = 1;
-    for (const token of tokens) {
-      next.fill(0);
+    for (let t = 0; t < tokens.length; t++) {
+      const token = tokens[t];
+      next.fill(0, 0, needed);
       if (token === "*" || token === "**" || token === "**/") {
         next[0] = prior[0];
         let reachable = !!prior[0];
@@ -199,9 +206,15 @@ export function mergePatch(target: JsonValue, patch: JsonValue): JsonValue {
 export function redactJson(source: string, pointers: string[]) {
   let root = parseExactJson(source);
   if (!pointers.length || pointers.length > 100) throw new Error("Provide 1–100 JSON Pointers, one per line.");
-  for (const pointer of pointers) if (!resolvePointer(root, pointer).found) throw new Error("Missing redaction path: " + pointer);
-  for (const pointer of [...new Set(pointers)].sort((a, b) => pointerSegments(b).length - pointerSegments(a).length)) {
+  const seen = new Set<string>();
+  const parsed: { pointer: string; segments: string[] }[] = [];
+  for (const pointer of pointers) {
     const segments = pointerSegments(pointer);
+    if (!resolvePointerSegments(root, segments).found) throw new Error("Missing redaction path: " + pointer);
+    if (!seen.has(pointer)) { seen.add(pointer); parsed.push({ pointer, segments }); }
+  }
+  parsed.sort((a, b) => b.segments.length - a.segments.length);
+  for (const { segments } of parsed) {
     if (!segments.length) { root = "[REDACTED]"; continue; }
     const parent = segments.length === 1 ? { found: true as const, value: root } : resolvePointerSegments(root, segments.slice(0, -1));
     const container = parent.found ? parent.value : null;
@@ -267,15 +280,24 @@ export function jsonlToArray(source: string) {
   return output;
 }
 
+const webhookEncoder = new TextEncoder();
+const TIMESTAMP_RE = /^\d{1,12}$/;
+const SIG_V1_RE = /^v1=[0-9a-f]{64}$/i;
+
+function hexToBytes32(hex: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
 export async function verifyAgentWebhook(body: string, secret: string, timestamp: string, signature: string, now = Date.now()) {
   if (!secret || secret.length > 4096) throw new Error("Provide a signing secret up to 4,096 characters.");
-  if (!/^\d{1,12}$/.test(timestamp)) throw new Error("Timestamp must be Unix seconds from X-AGFS-Timestamp.");
+  if (!TIMESTAMP_RE.test(timestamp)) throw new Error("Timestamp must be Unix seconds from X-AGFS-Timestamp.");
   const parts = signature.split(",").map((s) => s.trim());
-  if (!parts.length || parts.some((s) => !/^v1=[0-9a-f]{64}$/i.test(s))) throw new Error("Use the v1=<64 hex characters> signature header.");
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  const payload = enc.encode(timestamp + "." + body);
-  const checks = await Promise.all(parts.map((part) => crypto.subtle.verify("HMAC", key, Uint8Array.from(part.slice(3).match(/../g)!, (b) => parseInt(b, 16)), payload)));
+  if (!parts.length || parts.some((s) => !SIG_V1_RE.test(s))) throw new Error("Use the v1=<64 hex characters> signature header.");
+  const key = await crypto.subtle.importKey("raw", webhookEncoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const payload = webhookEncoder.encode(timestamp + "." + body);
+  const checks = await Promise.all(parts.map((part) => crypto.subtle.verify("HMAC", key, hexToBytes32(part.slice(3)), payload)));
   const ageSeconds = Math.floor(now / 1000) - Number(timestamp);
   const signatureValid = checks.some(Boolean), timestampFresh = ageSeconds >= 0 && ageSeconds <= 300;
   return { signatureValid, timestampFresh, ageSeconds, accepted: signatureValid && timestampFresh, note: "Also deduplicate X-AGFS-Event-ID in your receiver. This tool sends no network request." };

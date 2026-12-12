@@ -15,3 +15,5 @@ apps/web/worker-configuration.d.ts
 .dev.vars
 
 /release/
+__pycache__/
+*.pyc
