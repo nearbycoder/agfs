@@ -46,9 +46,9 @@ function HomePage() {
           <p className="mt-7 max-w-xl text-base leading-7 text-muted-foreground sm:text-lg">Screenshots, logs, and everything in between. Give your agents a private filesystem, and yourself a clear view of what they create.</p>
           <div className="mt-8 flex flex-wrap gap-3">
             {session.data?.user ? (
-              <Button asChild size="lg"><Link to="/app/files">Open workspace<ArrowRight /></Link></Button>
+              <Button asChild size="lg"><Link to="/app/files" reloadDocument>Open workspace<ArrowRight /></Link></Button>
             ) : (
-              <Button size="lg" onClick={handleSignIn}><FaGithub />Start with GitHub<ArrowRight /></Button>
+              <Button size="lg" data-bh-event="/app/files" onClick={handleSignIn}><FaGithub />Start with GitHub<ArrowRight /></Button>
             )}
             <Button asChild size="lg" variant="outline"><Link to="/cli">Explore the CLI</Link></Button>
           </div>
@@ -66,7 +66,7 @@ function HomePage() {
       <section className="pb-16 sm:pb-24" aria-label="Workspace preview">
         <div className="mb-4 flex items-center justify-between gap-4">
           <p className="section-label">Your workspace, at a glance</p>
-          <Link to="/app/files" className="flex items-center gap-1 text-xs font-medium text-primary">Take a look <ArrowUpRight className="size-3.5" /></Link>
+          <Link to="/app/files" reloadDocument className="flex items-center gap-1 text-xs font-medium text-primary">Take a look <ArrowUpRight className="size-3.5" /></Link>
         </div>
         <div className="product-shot">
           <div className="product-shot-caption"><span className="flex items-center gap-2"><FolderKanban className="size-4" /> agfs / workspace</span><span>Built around your files</span></div>
@@ -116,7 +116,7 @@ function HomePage() {
                 {PLAN_FEATURES.map((f) => <p className="flex items-center gap-2 text-sm" key={f}><Check className="size-4 text-primary" />{f}</p>)}
               </div>
               {plan.id === "free" ? (
-                <Button asChild className="w-full" variant="outline"><Link to="/app/files">Open your workspace <ArrowRight /></Link></Button>
+                <Button asChild className="w-full" variant="outline"><Link to="/app/files" reloadDocument>Open your workspace <ArrowRight /></Link></Button>
               ) : (
                 <p className="text-xs leading-6 text-muted-foreground">Self-serve upgrades are not available yet. Paid access is currently enabled manually for selected users.</p>
               )}

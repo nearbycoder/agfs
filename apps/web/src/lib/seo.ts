@@ -11,6 +11,10 @@ type SeoOptions = { title: string; description?: string; path?: string; robots?:
 export const pageTitle = (section: string) => `${section} | AGFS`;
 export const buildCanonicalUrl = (path = "/") => new URL(path, SITE_URL).toString();
 export const buildStructuredDataMeta = (structuredData: Record<string, unknown>) => [{ "script:ld+json": structuredData }];
+/** The pages that are counted. The workspace, sign-in and share links never are. */
+export const isCountedPage = (pathname: string) => pathname === "/" || pathname === "/cli";
+/** Counts visits with bloodhog, on agfs.dev only: a copy of AGFS elsewhere sends nothing. */
+export const statsScript = `/^(www\\.)?agfs\\.dev$/.test(location.hostname)&&(async u=>{try{await fetch(u,{referrerPolicy:"no-referrer"});await import(u)}catch{}})("https://app.bloodhog.com/t.js?k=bhp_M0yW-AtzOfmZMx2rxpjcEUQsOMt4wr0GWmTNaZZZ_js")`;
 export const siteHeadLinks = [
   { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
   { rel: "manifest", href: "/site.webmanifest" },

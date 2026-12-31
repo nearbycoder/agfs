@@ -44,7 +44,7 @@ function CliPage() {
             <p className="section-copy mt-3">Add the endpoint below to your MCP client with a scoped AGFS bearer token. AGFS supports the July 2026 stateless protocol and older Streamable HTTP clients.</p>
             <div className="my-6 overflow-x-auto rounded-lg border bg-muted p-4 font-mono text-sm">https://agfs.dev/mcp</div>
             <p className="section-copy">Give each token only the folders and permissions it needs. New tokens expire in 30 days by default.</p>
-            <Button asChild className="mt-5" variant="outline"><Link to="/app/tokens"><KeyRound />Create a scoped token<ArrowRight /></Link></Button>
+            <Button asChild className="mt-5" variant="outline"><Link to="/app/tokens" reloadDocument><KeyRound />Create a scoped token<ArrowRight /></Link></Button>
           </section>
           <section id="recovery" className="space-y-5">
             <div><p className="section-label mb-2">04 / Pick up where you left off</p><h2 className="text-2xl font-semibold tracking-tight">Resume uploads. Recover files.</h2><p className="section-copy mt-3">Repeat an upload command within 24 hours to resume. Browse retained versions and trash before restoring a file.</p></div>
@@ -54,7 +54,7 @@ function CliPage() {
             <div><p className="section-label mb-2">05 / Run headlessly</p><h2 className="text-2xl font-semibold tracking-tight">Connect your automation</h2><p className="section-copy mt-3">Use an agent token in your environment when a browser is unavailable. Keep the token in your environment's secret store.</p></div>
             <CodeWindow title="Environment">{`export AGFS_BASE_URL=https://agfs.dev\nexport AGFS_TOKEN=agfs_pat_...`}</CodeWindow>
             <div className="flex flex-wrap gap-3">
-              <Button asChild><Link to="/app/files">Open workspace<ArrowRight /></Link></Button>
+              <Button asChild><Link to="/app/files" reloadDocument>Open workspace<ArrowRight /></Link></Button>
               <Button asChild variant="outline"><a href="https://github.com/nearbycoder/agfs" target="_blank" rel="noreferrer">Browse the source ↗</a></Button>
             </div>
           </section>
