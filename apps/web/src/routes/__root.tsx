@@ -10,7 +10,7 @@ import { ThemeToggle } from "~/components/ThemeToggle";
 import { Button } from "~/components/ui/button";
 import { authClient } from "~/lib/auth-client";
 import { themeScript } from "~/lib/browser-helpers";
-import { buildSeoHead, DEFAULT_DESCRIPTION, SITE_NAME, SITE_TITLE, siteHeadLinks } from "~/lib/seo";
+import { buildSeoHead, DEFAULT_DESCRIPTION, SITE_NAME, SITE_TITLE, isCountedPage, siteHeadLinks, statsScript } from "~/lib/seo";
 import appCss from "~/styles/app.css?url";
 
 export const Route = createRootRoute({
@@ -29,7 +29,8 @@ export const Route = createRootRoute({
 });
 
 function RootDocument({ children }: { children: ReactNode }) {
-  const isPublic = !useLocation().pathname.startsWith("/app");
+  const { pathname } = useLocation();
+  const isPublic = !pathname.startsWith("/app");
   const session = authClient.useSession();
 
   return (
@@ -37,6 +38,8 @@ function RootDocument({ children }: { children: ReactNode }) {
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
         <HeadContent />
+        {/* Links from a counted page to the workspace load a new document, so the counter never runs there. */}
+        {isCountedPage(pathname) ? <script referrerPolicy="no-referrer" dangerouslySetInnerHTML={{ __html: statsScript }} /> : null}
       </head>
       <body>
         <a href="#main-content" className="skip-link">Skip to content</a>
@@ -52,7 +55,7 @@ function RootDocument({ children }: { children: ReactNode }) {
                 </nav>
                 <div className="flex items-center gap-2">
                   <ThemeToggle />
-                  <Button asChild size="sm"><Link to="/app/files">{session.data?.user ? "Workspace" : "Get started"}<ArrowUpRight /></Link></Button>
+                  <Button asChild size="sm"><Link to="/app/files" reloadDocument>{session.data?.user ? "Workspace" : "Get started"}<ArrowUpRight /></Link></Button>
                 </div>
               </div>
             </header>
